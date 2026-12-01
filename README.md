@@ -16,7 +16,7 @@ It was written to run performance tests on a Vita unattended: a test script rebo
 the lock screen, launches an app, presses buttons, waits for files to appear, takes screenshots and pulls
 results, all from the PC. It drove the VitaShell VPK install benchmarks of the VitaWorks project.
 
-Current version: **0.2.8** (kernel API 6), see `common/vwagent.h`.
+Current version: **0.2.9** (kernel API 6), see `common/vwagent.h`.
 
 ## Contents
 
@@ -216,7 +216,7 @@ This:
 - removes any existing vwagent lines, then inserts `ur0:tai/vwagent.skprx` under `*KERNEL` and
   `ur0:tai/vwagent.suprx` under `*main`, after the plugin lines that directly follow the header (before
   the next blank line, comment or section). Section names are matched case-insensitively; a missing
-  section is appended at the end. Line endings (CRLF or LF) are kept;
+  section is appended at the end as `*KERNEL` or `*main`. Line endings (CRLF or LF) are kept;
 - prints the section headers and vwagent lines of the result.
 
 ### Update
@@ -285,8 +285,8 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `press` | `BUTTONS [ms]` | `OK 0x<mask> <ms>ms hooks=0x<hooks>` | Holds the buttons for `ms` (default 120, clamped to 20..60000) and replies 50 ms after release. |
 | `hold` | `BUTTONS [ms]` | same as `press` | Same as `press` but replies at once. A later `press`/`hold` replaces the current one. |
 | `release` | | `OK released` | Ends a `hold` early. |
-| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. |
-| `swipe` | `X0 Y0 X1 Y1 [ms] [hold] [back]` | `OK front (X0,Y0)->(X1,Y1) <ms>+<hold>ms hooks=0x<hooks>` | Finger rests 150 ms on the start point, moves to the end point over `ms` (default 300, max 10000), stays `hold` ms (default 50, max 60000), lifts. See the note on `pre` below. |
+| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. |
+| `swipe` | `X0 Y0 X1 Y1 [ms] [hold] [pre] [back]` | `OK front (X0,Y0)->(X1,Y1) <pre>+<ms>+<hold>ms hooks=0x<hooks>` | Finger rests `pre` ms (default 150, max 5000) on the start point, moves to the end point over `ms` (default 300, max 10000), stays `hold` ms (default 50, max 60000), lifts. See the timing note below. |
 | `screen` | `on` \| `off` | `OK 0x<ret>` | `off`: `scePowerRequestDisplayOff`. Anything else (or nothing): `scePowerRequestDisplayOn`. Error: `ERR 0x<code>`. |
 | `keepawake` | `[0\|1\|2]` | `OK <mode>` | 0 = normal power management, 1 = no auto-suspend (default), 2 = no auto-suspend and the screen stays on. Without an argument, returns the current mode. The mode is saved in `ux0:data/vwagent/keepawake` and used from the next boot. Values outside 0..2 are ignored. |
 | `reboot` | | `OK rebooting` | Cold reset (`scePowerRequestColdReset`) 0.5 s after the reply. |
@@ -312,11 +312,9 @@ the pad through the hooked functions.
 1920x1088). The finger is written as a single report (one finger); while it is down it replaces what the
 real panel reports on that side.
 
-**Note on `swipe` and `pre`.** The plugin accepts at most six numbers. A seventh number (the "rest before
-moving" time, which the code reserves as `pre` and the usage message mentions) is not parsed: the rest
-time is always 150 ms, and any `back` written after a seventh number is ignored. Use
-`swipe X0 Y0 X1 Y1 ms hold back` to swipe on the rear panel. The reply comes `ms + hold + 60` ms after
-the command, which is about 90 ms before the finger actually lifts (the 150 ms rest is not counted).
+**Timing of `touch` and `swipe`.** The reply comes `pre + ms + hold + 60` ms after the command, that
+is after the finger has lifted. (Before 0.2.9, `swipe` parsed at most six numbers, so `pre` and a `back`
+after it were ignored, and the reply came about 90 ms before the finger lifted.)
 
 ### state
 
@@ -324,7 +322,7 @@ Example (formatted):
 
 ```json
 {
-  "version": "0.2.8",
+  "version": "0.2.9",
   "kernel": 6,
   "uptime_ms": 183402,
   "battery": 87,
@@ -481,7 +479,7 @@ The `Agent` keeps one command connection open and opens a new FTP connection for
 | `hold(buttons, ms)` | str | `hold`. |
 | `release()` | str | `release`. |
 | `touch(x, y, ms=100, back=False)` | str | `touch`. |
-| `swipe(x0, y0, x1, y1, ms=300, hold=50, back=False, pre=150)` | str | Sends `swipe ... ms hold pre [back]`. Because the agent ignores the seventh number, `pre` has no effect and `back=True` is ignored (front panel is used); see the note on `swipe` above. |
+| `swipe(x0, y0, x1, y1, ms=300, hold=50, back=False, pre=150)` | str | Sends `swipe x0 y0 x1 y1 ms hold pre [back]`: rest `pre` ms on the start point, move over `ms`, hold `hold` ms at the end. Returns after the finger lifts. |
 | `screenshot()` | `(info dict, bytes)` | Raw screenshot: header JSON and `w*h*4` pixel bytes. |
 | `screenshot_png(path)` | info dict | Saves a PNG (alpha forced to 255). Warns if the pixel format is not 0. |
 | `lock_screen_showing()` | bool | True if `foreground` is `main`, the screen is 960 wide, and the pixels listed in `host/lockscreen_sig.json` (the lock screen's peel corner, independent of the wallpaper) match within an average difference of 20. |

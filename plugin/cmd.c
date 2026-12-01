@@ -178,10 +178,10 @@ static void cmd_press(int s, char *arg, int hold_only) {
  * Screen pixels (960x544) are doubled to panel units. Replies after the finger lifts. */
 static void cmd_touch(int s, char *arg, int swipe) {
   if (!agent_kernel_ok()) { send_fmt(s, "ERR kernel module missing\n"); return; }
-  unsigned int v[6] = {0};
+  unsigned int v[7] = {0};   /* swipe: X0 Y0 X1 Y1 ms hold pre */
   int n = 0, back = 0;
   const char *p = arg;
-  while (*p && n < 6) {
+  while (*p && n < 7) {
     while (*p == ' ') p++;
     if (!*p) break;
     if (!strncmp(p, "back", 4)) { back = 1; p += 4; continue; }
@@ -208,8 +208,8 @@ static void cmd_touch(int s, char *arg, int swipe) {
   if (move > 10000 || hold > 60000 || pre > 5000) { send_fmt(s, "ERR duration too long\n"); return; }
   int r = vwaKTouch((back ? 1 : 0) | (hold << 8), (x0 * 2) | ((y0 * 2) << 16), (x1 * 2) | ((y1 * 2) << 16), move | (pre << 16));
   if (r <= 0) { send_fmt(s, "ERR no SceTouch hook installed (0x%08x)\n", r); return; }
-  sceKernelDelayThread((move + hold + 60) * 1000);
-  send_fmt(s, "OK %s (%u,%u)->(%u,%u) %u+%ums hooks=0x%x\n", back ? "back" : "front", x0, y0, x1, y1, move, hold, r);
+  sceKernelDelayThread((pre + move + hold + 60) * 1000);   /* reply after the finger lifts */
+  send_fmt(s, "OK %s (%u,%u)->(%u,%u) %u+%u+%ums hooks=0x%x\n", back ? "back" : "front", x0, y0, x1, y1, pre, move, hold, r);
 }
 
 static int session(SceSize args, void *argp) {

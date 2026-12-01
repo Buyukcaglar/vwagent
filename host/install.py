@@ -44,7 +44,9 @@ def edit_config(text, add):
     lines = [l for l in text.replace("\r\n", "\n").split("\n") if l.strip() not in (KLINE, ULINE)]
     if add:
         def insert_after_header(header, line):
-            i = next((k for k, l in enumerate(lines) if l.strip().lower() == header), None)
+            # taiHEN section headers are matched case-insensitively here, but a missing one is
+            # written in its usual form: *KERNEL, *main
+            i = next((k for k, l in enumerate(lines) if l.strip().lower() == header.lower()), None)
             if i is None:
                 lines.extend([header, line])
                 return
@@ -52,7 +54,7 @@ def edit_config(text, add):
             while j < len(lines) and lines[j].strip() and not lines[j].startswith(("*", "#")):
                 j += 1
             lines.insert(j, line)
-        insert_after_header("*kernel", KLINE)
+        insert_after_header("*KERNEL", KLINE)
         insert_after_header("*main", ULINE)
     return nl.join(lines)
 

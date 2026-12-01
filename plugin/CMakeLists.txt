@@ -1,0 +1,14 @@
+cmake_minimum_required(VERSION 3.10)
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+endif()
+project(vwagent_plugin C)
+include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+# KERNEL_STUBS: directory with libvwagent_stub.a from the kernel build
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -Werror -std=gnu11 -O2 -nostdlib -fno-builtin-printf")
+link_directories(${KERNEL_STUBS})
+add_executable(vwagent_shell main.c util.c ftp.c cmd.c)
+target_link_libraries(vwagent_shell vwagent_stub SceLibKernel_stub SceKernelThreadMgr_stub SceKernelModulemgr_stub
+  SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak SceSysmodule_stub SceAppMgr_stub ScePower_stub
+  SceCtrl_stub gcc)
+vita_create_self(vwagent.suprx vwagent_shell CONFIG exports.yml UNSAFE)

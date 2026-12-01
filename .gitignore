@@ -1,0 +1,17 @@
+# build outputs
+out/
+build/
+*.skprx
+*.suprx
+*.velf
+*.self
+
+# local test captures (screenshots of the console)
+test_out/
+
+# config.txt backups written by host/install.py
+host/config_backup_*.txt
+
+# Python
+__pycache__/
+.vwa_host

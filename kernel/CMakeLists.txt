@@ -1,0 +1,12 @@
+cmake_minimum_required(VERSION 3.10)
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+  set(CMAKE_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake" CACHE PATH "toolchain file")
+endif()
+project(vwagent_kernel C)
+include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -Werror -std=gnu11 -O2 -nostdlib -fno-optimize-sibling-calls -fno-builtin-memcpy")
+add_executable(vwagent main.c)
+target_link_libraries(vwagent taihenForKernel_stub SceDisplayForDriver_stub SceSysmemForDriver_stub
+  SceThreadmgrForDriver_stub SceSysclibForDriver_stub SceKernelSuspendForDriver_stub taihenModuleUtils_stub gcc)
+vita_create_self(vwagent.skprx vwagent CONFIG exports.yml UNSAFE)
+vita_create_stubs(stubs vwagent ${CMAKE_CURRENT_SOURCE_DIR}/exports.yml KERNEL)

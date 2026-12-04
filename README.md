@@ -16,7 +16,11 @@ It was written to run performance tests on a Vita unattended: a test script rebo
 the lock screen, launches an app, presses buttons, waits for files to appear, takes screenshots and pulls
 results, all from the PC. It drove the VitaShell VPK install benchmarks of the VitaWorks project.
 
-Current version: **0.3.0** (kernel API 6), see `common/vwagent.h`.
+Current version: **0.4.0** (kernel API 7), see `common/vwagent.h`. 0.4.0 adds an A/B boot loader for
+crash-safe updates, request ids with deduplication and outcome lookup, exclusive control ownership,
+pairing with scoped access for both ports, capability negotiation, region captures, and stricter input
+validation. What of it is validated on hardware and what is not yet is listed in
+[Validation status](#validation-status).
 
 ## Contents
 
@@ -26,11 +30,15 @@ Current version: **0.3.0** (kernel API 6), see `common/vwagent.h`.
 - [Build](#build)
 - [Install, update, uninstall](#install-update-uninstall)
 - [Command server reference (port 1339)](#command-server-reference-port-1339)
+- [Requests, outcomes and retries](#requests-outcomes-and-retries)
+- [Access control](#access-control)
+- [Capabilities and firmware](#capabilities-and-firmware)
 - [Host tools: vwa.py](#host-tools-vwapy)
 - [FTP server (port 1338)](#ftp-server-port-1338)
 - [Files on the Vita](#files-on-the-vita)
 - [Power policy](#power-policy)
 - [Notes and pitfalls](#notes-and-pitfalls)
+- [Validation status](#validation-status)
 - [License](#license)
 
 ## Requirements
@@ -54,11 +62,12 @@ Current version: **0.3.0** (kernel API 6), see `common/vwagent.h`.
 
 ## Safety
 
-**vwagent is an unauthenticated remote-control agent.** Anyone who can reach the console on ports 1338
-and 1339 can read, write and delete any file on any mounted device (including `ur0:` and `os0:` if it is
-mounted writable), launch and close apps, inject input and reboot the console. The FTP server accepts any
-user name and password. Use it only on a trusted LAN, never on a public or shared network, and remove it
-when you no longer need it.
+**vwagent is a remote-control agent, open by default.** Until you enable access control (see
+[Access control](#access-control)), anyone who can reach the console on ports 1338 and 1339 can read,
+write and delete any file on any mounted device (including `ur0:` and `os0:` if it is mounted writable),
+launch and close apps, inject input and reboot the console, exactly as with 0.3.0. With access control
+on, clients need a paired key, but traffic is still **not encrypted**: use it only on a trusted LAN, never
+on a public or shared network, and remove it when you no longer need it.
 
 A SceShell plugin that crashes at start-up can make the console unusable, so the plugin is defensive:
 
@@ -69,8 +78,18 @@ A SceShell plugin that crashes at start-up can make the console unusable, so the
     or create or delete it by hand);
   - 3 starts in a row did not stay up for 60 seconds. The counter is in `ux0:data/vwagent/starts`; it is
     reset to 0 after 60 healthy seconds. Delete it or write `0` into it to try again.
+- "Healthy" means: networking initialised, both listeners bound and listening, all threads started, and
+  60 s without a crash. Only then is the start counter reset (0.3.0 reset it after 60 s whether or not the
+  servers had started).
+- The kernel module and the loader are imported **weakly**: if either is missing or of another API, the
+  servers still start and report the feature as off (`hello`, `caps`).
+- Neither part can be unloaded: both `module_stop` functions refuse (the server and session threads run
+  for the life of SceShell and block in `accept`/`recv`, so they cannot be stopped and joined safely).
 - The kernel module's `module_start` only initialises two mutexes. It installs no hooks until the plugin
   first asks for button or touch injection.
+- **Access-control recovery** needs someone at the console: hold **L + R + Triangle** while the LiveArea
+  comes up, or create the file `ux0:data/vwagent/auth_reset` (for example with VitaShell). The credential
+  store is moved aside to `ux0:data/vwagent/auth.reset<N>` and the agent starts open (legacy mode).
 
 If the console does not boot properly with vwagent installed, use the usual taiHEN recovery: holding
 **L** while the console boots makes HENkaku Ensō skip loading taiHEN plugins. Then remove the two
@@ -78,12 +97,13 @@ vwagent lines from `ur0:tai/config.txt` (see [Uninstall](#uninstall)).
 
 ## Architecture
 
-vwagent has two binaries built from one source tree:
+vwagent has three binaries built from one source tree:
 
-| part | loaded from `ur0:tai/config.txt` | runs in | does |
+| part | loaded from | runs in | does |
 |---|---|---|---|
-| `vwagent.skprx` (`kernel/`) | `*KERNEL` section | kernel | Reads the framebuffer currently on screen (whichever process owns it); injects buttons by hooking SceCtrl; injects touch through the touch driver; touch diagnostics and recorder. Exports these as syscalls (library `vwagent_user`). |
-| `vwagent.suprx` (`plugin/`) | `*main` section (SceShell) | the SceShell process (user mode) | FTP server, command server, app control through SceAppMgr, keep-awake, display on/off, reboot, log. Calls the kernel module's syscalls for screenshots and input. |
+| `vwagent_ldr.skprx` (`loader/`), installed as `ur0:tai/vwagent.skprx` | `*KERNEL` section of the taiHEN config | kernel | A/B boot loader: picks a slot from the update record, copies that slot's plugin to `ur0:tai/vwagent.suprx` and loads that slot's kernel module. Never changes during updates. Exports `vwaLdrInfo/Commit/Rollback/Stage` (library `vwagent_ldr_user`). See [Update design](#update-design). |
+| `vwagent.skprx` (`kernel/`), in `ur0:tai/vwagent/<slot>/` | the loader (0.3.0 installs: `*KERNEL` directly) | kernel | Reads the framebuffer currently on screen (whichever process owns it); injects buttons by hooking SceCtrl; injects touch through the touch driver; touch diagnostics and recorder. Exports these as syscalls (library `vwagent_user`). |
+| `vwagent.suprx` (`plugin/`), copied to `ur0:tai/vwagent.suprx` | `*main` section (SceShell) | the SceShell process (user mode) | FTP server, command server, app control through SceAppMgr, keep-awake, display on/off, reboot, log. Calls the kernel module's syscalls for screenshots and input. |
 
 `common/vwagent.h` is the interface between the two: the syscall prototypes, `VWA_VERSION_STR` and
 `VWA_KERNEL_API`.
@@ -92,8 +112,8 @@ vwagent has two binaries built from one source tree:
 
 | thread | started | does |
 |---|---|---|
-| `vwa_main` | `module_start` | Waits 3 s, opens the log, runs the dormancy checks, increments the start counter, checks the kernel API version, starts the other threads, initialises networking, then after 60 s resets the start counter and exits. |
-| `vwa_awake` | first, before networking | Keep-awake loop: every 4 s calls `sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND)` (mode 1 and 2) and `sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF)` (mode 2). |
+| `vwa_main` | `module_start` | Waits 3 s, opens the log, runs the dormancy and access-reset checks, increments the start counter, checks the kernel API version and firmware, reads the loader state, makes the boot id, loads the credential store, starts the other threads and networking, then once healthy (after at least 60 s) resets the start counter and exits. |
+| `vwa_awake` | first, before networking | Every 2 s: `sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND)` (base mode 1, or while a screen lease runs) and `...DISABLE_OLED_OFF` (while a screen lease runs); `vwaKTouchSweep()` (expires finished gestures and button holds on the 64-bit clock). |
 | `vwa_ftp` | after `net_start()` | FTP listener on port 1338; one `vwa_ftp_s` thread per session, at most 4 sessions. |
 | `vwa_cmd` | after `net_start()` | Command listener on port 1339; one `vwa_cmd_s` thread per session, at most 6 sessions. |
 
@@ -108,7 +128,10 @@ links against it, so the plugin calls them like ordinary functions:
 
 | syscall | used by | does |
 |---|---|---|
-| `vwaKApiVersion()` | start-up, `state` | Returns `VWA_KERNEL_API` (6). The plugin only uses the kernel module if this matches its own value. |
+| `vwaKApiVersion()` | start-up, `state` | Returns `VWA_KERNEL_API` (7). The plugin only uses the kernel module if this matches its own value. |
+| `vwaKInfo(info)` | start-up, `hello` | API, version, build id, firmware (`ksceKernelGetSystemSwVersion`), whether it is validated (3.74), SceTouch NID, touch callback and expiry counters. |
+| `vwaKFbReadEx(req, dst, cap, used)` | `capture`, `screenshot` | Reads a region (x0, y0, cols, rows) of the on-screen framebuffer. With `VWA_FB_EXPECT` set, refuses (`VWA_KERR_CHANGED`) if the owner pid, size, pitch or format differ from the expected ones, so a capture never mixes two owners or geometries. Reports the base and vblank of the buffer it read. |
+| `vwaKTouchSweep()` | `vwa_awake` | Expires finished gestures/holds using the 64-bit clock (see AG01 below). |
 | `vwaKFbInfo(info)` | `state`, `screenshot` | Describes the on-screen framebuffer of the primary display head: owner pid, width, height, pitch, pixel format, vblank count. |
 | `vwaKFbRead(y0_rows, width, dst, size)` | `screenshot` | Copies rows of the on-screen framebuffer (tightly packed, `width*4` bytes per row) to the caller, in strips of up to 64 KiB. Copies from the owner process with `ksceKernelCopyFromUserProc`, falling back to mapping the strip with `ksceKernelProcUserMap`. |
 | `vwaKSetButtons(mask, ms)` | `press`, `hold`, `release` | Holds the buttons for up to 60 s. Installs the SceCtrl hooks on first use. Returns the mask of hooks installed. |
@@ -140,6 +163,15 @@ recorder and the `touchdiag` counters. Starting a gesture also calls
 Gesture limits enforced in the kernel: move up to 10 s, rest before moving up to 5 s, hold up to 60 s.
 The touch id increments per gesture (1 to 127).
 
+**Gesture expiry (0.4.0).** A gesture (and a button hold) is published by the writer with a sequence lock
+and a generation number (`common/gesture.h`, host-tested under TSAN). The driver callback never blocks: it
+takes a consistent snapshot, reads the 32-bit microsecond clock *after* the snapshot, computes the elapsed
+time with wrap-safe unsigned arithmetic, and when the gesture is over (plus 1 s grace) it clears it with a
+compare-and-swap on the generation it read, so an expiring old gesture can never cancel a newer one that
+replaced it in between. The keep-awake thread also sweeps every 2 s on the 64-bit clock, so a gesture
+cannot come back when the 32-bit clock wraps (every 71 min 35 s) even if no touch sample was taken.
+Touch injection is refused on firmware other than 3.74 unless `ux0:data/vwagent/allow_unvalidated` exists.
+
 **Kernel module lifetime.** `module_stop` refuses to stop: the plugin imports its syscalls, so the
 module stays loaded until reboot.
 
@@ -156,21 +188,37 @@ It:
 1. uses `VITASDK` (default `~/vitasdk`) and puts `$VITASDK/bin` on `PATH`;
 2. builds in `BUILD_DIR` (default `~/vw/build/vwagent`, outside the source tree; the directory is
    deleted and re-created on every run);
-3. builds the kernel module first (`kernel/`), which also produces the stub library
-   `libvwagent_stub.a`;
-4. builds the plugin (`plugin/`) with `-DKERNEL_STUBS=<dir of libvwagent_stub.a>`;
-5. copies `vwagent.skprx` and `vwagent.suprx` to `out/` in the source tree.
+3. sets the build id (`VWA_BUILD_ID`, default: the short commit, `-dirty` if tracked files are modified),
+   compiled into the kernel module and the plugin and reported by `hello`;
+4. builds the kernel module (`kernel/`) and the loader (`loader/`), which also produce the weak stub
+   libraries `libvwagent_stub_weak.a` and `libvwagent_ldr_stub_weak.a`;
+5. builds the plugin (`plugin/`) against both;
+6. copies `vwagent.skprx`, `vwagent.suprx` and `vwagent_ldr.skprx` to `out/` and writes
+   `out/build-manifest.json`: version, kernel API, build id, source commit, dirty flag, UTC build time,
+   toolchain versions, and size, SHA-256 and CRC-32 of each file. `install.py` refuses files that do not
+   match their manifest, and builds from dirty sources unless `--allow-dirty`.
 
-Only lines with `error`, `warning` or `undefined` from `make` are printed. Both parts build with
-`-Wall -Werror`. The script stops (`set -e` and `test -f`) if either binary was not produced.
+All parts build with `-Wall -Werror`; on an error the script prints the compiler's error lines and stops.
+
+**Host tests** (no console needed):
+
+```sh
+tests/run_c_tests.sh                               # WSL/Linux: the plugin's pure logic, ASAN+UBSAN and TSAN
+python -m unittest discover -s tests/py -v         # vwa.py and install.py against a simulated console
+```
+
+The C tests build `plugin/{proto,lease,reqtab,owner,sha256,auth,dispatch}.c`, `common/gesture.h` and
+`common/ldrrec.h` for the host (`plugin/pure.h` maps the SDK calls) and write loader vectors that
+`tests/py/test_vwaldr.py` checks the Python port against.
 
 To build by hand:
 
 ```sh
 export VITASDK=~/vitasdk PATH=$VITASDK/bin:$PATH
-mkdir -p build/kernel build/plugin
+mkdir -p build/kernel build/loader build/plugin
 (cd build/kernel && cmake ../../kernel && make)
-(cd build/plugin && cmake ../../plugin -DKERNEL_STUBS="$(dirname "$(find ../kernel -name libvwagent_stub.a | head -1)")" && make)
+(cd build/loader && cmake ../../loader && make)
+(cd build/plugin && cmake ../../plugin -DKERNEL_STUBS="$(pwd)/../kernel" -DLOADER_STUBS="$(pwd)/../loader" && make)
 ```
 
 The plugin is built without newlib: `plugin/util.c` maps the few libc functions it needs onto
@@ -178,7 +226,9 @@ The plugin is built without newlib: `plugin/util.c` maps the few libc functions 
 
 ## Install, update, uninstall
 
-The two files go to `ur0:tai/`, and `ur0:tai/config.txt` gets one line in each of two sections:
+taiHEN loads two lines from its config (`ux0:tai/config.txt` if that file exists, else
+`ur0:tai/config.txt`; `install.py` finds out which one is in effect and warns if the other one also
+mentions vwagent):
 
 ```
 *KERNEL
@@ -188,20 +238,89 @@ ur0:tai/vwagent.skprx
 ur0:tai/vwagent.suprx
 ```
 
-Note that taiHEN uses `ux0:tai/config.txt` instead if that file exists. `install.py` only edits
-`ur0:tai/config.txt`; if you use `ux0:tai/config.txt`, edit that file by hand.
+With 0.4.0, `ur0:tai/vwagent.skprx` is the **loader**, and the agent itself lives in two slots. The config
+lines never change during an update.
 
-Kernel plugins are only loaded at boot, so **reboot** after installing or updating.
+Kernel plugins are only loaded at boot, so every change takes effect after a **reboot**.
 
-### First install by hand
+### Update design
 
-1. Copy `out/vwagent.skprx` and `out/vwagent.suprx` to `ur0:tai/` (with VitaShell over FTP or USB).
-2. Add `ur0:tai/vwagent.skprx` under `*KERNEL` and `ur0:tai/vwagent.suprx` under `*main` in
-   `ur0:tai/config.txt`. Keep a copy of the original file.
-3. Reboot the console. After about 10 to 20 seconds the agent answers:
-   `python host/vwa.py --host <vita-ip> ping`.
+Layout on the console (all on `ur0:`, which is mounted when `*KERNEL` plugins load):
 
-### First install with install.py
+| path | what |
+|---|---|
+| `ur0:tai/vwagent.skprx` | the loader (`vwagent_ldr.skprx`) |
+| `ur0:tai/vwagent.suprx` | the plugin taiHEN loads; the loader copies it from the slot it boots, before SceShell starts |
+| `ur0:tai/vwagent/a/`, `ur0:tai/vwagent/b/` | the two slots, each `vwagent.skprx` + `vwagent.suprx` |
+| `ur0:tai/vwagent/rec0.txt`, `rec1.txt` | the update record, written alternately (`vwaldr1 seq=.. active=.. pending=.. tries=.. failed=.. a=size:crc,size:crc b=.. crc=..`) |
+| `ur0:tai/vwagent/boot.txt` | one line per boot: slot, reason, load/sync/write results |
+
+At boot the loader reads both records and uses the newest one whose CRC is valid (a torn write damages
+only the record being written). It checks each slot's files against the sizes and CRC-32s in the record.
+Then:
+
+- nothing pending: boot the active slot (or, if its files are damaged, the other slot if that one is
+  intact and not marked failed);
+- a slot pending with `tries=0`: record `tries=1` first, then boot it **once**;
+- a slot still pending at the next boot (nobody committed it), or whose files are damaged, or whose kernel
+  module fails to load: mark it failed and boot the active slot. A failed kernel load falls back in the
+  same boot.
+
+`install.py` puts a new pair into the inactive slot, verifies it, stages it (`update stage`, which makes the
+loader re-check the CRCs on the card), reboots, and then waits for the new agent and checks its version,
+build id, kernel API and build, the slot it booted from, and its start-up health. Only then does it send
+`update commit`. If any check fails it sends `update rollback` and reboots (when the new agent answers),
+or tells you to reboot (when nothing answers): the loader then rolls back by itself because the slot was
+tried once and never committed. **The new plugin never has to repair anything:** recovery is done by the
+loader, which is old code, and by the host.
+
+Every file is written as `<name>.part`, verified (SHA-256 computed on the console with `HASH`, or read
+back on servers without it), and then renamed over the target (`SITE PUBLISH`, or a rename of the old
+file to `<name>.vwaold` first on servers without it). The previous file stays valid until the new one is
+complete; `install.py recover` finishes or undoes a replacement that was cut between its two renames.
+Copies of everything replaced go to `host/backups/<UTC stamp>-<label>/` with a `backup.json` (sizes,
+SHA-256).
+
+### Migrating an installed 0.3.0
+
+```sh
+./build.sh
+python host/install.py migrate --host <vita-ip>
+```
+
+1. Checks the effective config loads both lines; refuses if the loader is already installed.
+2. Backs up the installed pair (`host/backups/<stamp>-pre-migrate/`): this is the known-good pair.
+3. Uploads the old pair to slot `a` and the new build to slot `b`, each verified.
+4. Writes the record `active=a pending=b`.
+5. Replaces `ur0:tai/vwagent.skprx` with the loader (the only change at a fixed path).
+6. Reboots through the 0.3.0 agent, waits 75 s, confirms the new agent (identity, API, slot `b`, health)
+   and commits. On failure: rollback as described above; the console comes back with 0.3.0 from slot `a`.
+
+A crash or power loss at any step leaves a bootable console: before step 5 nothing at the fixed paths
+changed; after it the loader boots slot `b` once and then falls back to `a`. The one window where nothing
+answers is a power loss between the two renames of step 5 (no kernel module at the fixed path, so the
+0.3.0 plugin cannot load): run `install.py recover --port 1337` through VitaShell's FTP, reboot, and run
+`migrate` again (it starts over when it finds a record but no loader).
+
+**Going back to the installed 0.3.0 pair**, at any time:
+
+- loader in place, new agent not committed: reboot (twice at most): the loader returns to slot `a`;
+- new agent committed: `python host/install.py rollback` does not apply (nothing pending); use
+  `python host/install.py restore-legacy host/backups/<stamp>-pre-migrate` (through the agent's FTP, or
+  `--port 1337` with VitaShell's FTP if no agent answers), then reboot. This puts the backed-up pair back
+  at the fixed paths, removing the loader from the boot path.
+
+### Updating (loader installed)
+
+```sh
+./build.sh
+python host/install.py update --host <vita-ip>
+```
+
+Refuses while a slot is pending or the booted slot is not the active one. Use `--no-reboot` to stage only;
+then `commit` after the reboot, or `rollback` before it.
+
+### First install
 
 With VitaShell's FTP server running on the Vita (port 1337):
 
@@ -209,29 +328,12 @@ With VitaShell's FTP server running on the Vita (port 1337):
 python host/install.py install --host <vita-ip>
 ```
 
-This:
-
-- uploads `out/vwagent.skprx` and `out/vwagent.suprx` to `ur0:tai/` and reads each one back to verify it;
-- saves the current `config.txt` next to the script as `host/config_backup_<YYYYMMDD_HHMMSS>.txt`;
-- saves it on the Vita as `ur0:tai/config_pre_vwagent.txt`, only if that file does not exist yet;
-- removes any existing vwagent lines, then inserts `ur0:tai/vwagent.skprx` under `*KERNEL` and
-  `ur0:tai/vwagent.suprx` under `*main`, after the plugin lines that directly follow the header (before
-  the next blank line, comment or section). Section names are matched case-insensitively; a missing
-  section is appended at the end as `*KERNEL` or `*main`. Line endings (CRLF or LF) are kept;
-- prints the section headers and vwagent lines of the result.
-
-### Update
-
-Once the agent runs, update it through its own FTP server (port 1338), then reboot:
-
-```sh
-./build.sh
-python host/install.py update --host <vita-ip>
-python host/vwa.py --host <vita-ip> reboot
-```
-
-`update` only replaces the two files (verified by reading them back); it does not touch `config.txt`.
-Replacing the files while they are loaded works because they are only read at boot.
+This creates the slot directories, puts the build in slot `a`, writes the record `active=a`, copies the
+plugin to `ur0:tai/vwagent.suprx` and the loader to `ur0:tai/vwagent.skprx`, saves the effective config to
+`host/backups/config_<stamp>.txt`, and adds the two lines to it. The edit keeps every other line and the
+file's line endings byte for byte (inserted lines use the file's own line ending); vwagent lines are put
+after the plugin lines directly under `*KERNEL` / `*main`, and a missing section is appended. Then reboot
+the console by hand (VitaShell cannot) and check with `python host/install.py status`.
 
 ### Uninstall
 
@@ -240,20 +342,35 @@ python host/install.py uninstall --host <vita-ip>             # through VitaShel
 python host/install.py uninstall --host <vita-ip> --port 1338 # or through the agent's FTP
 ```
 
-`uninstall` backs up `config.txt` next to the script and removes the two vwagent lines. It leaves the
-files in `ur0:tai/` and `ux0:data/vwagent/` in place. Reboot to unload the agent, then delete
-`ur0:tai/vwagent.skprx`, `ur0:tai/vwagent.suprx` and `ux0:data/vwagent/` if you want them gone.
-
-By hand: remove the two lines from `ur0:tai/config.txt` (or restore `ur0:tai/config_pre_vwagent.txt`)
-and reboot. To switch the agent off without uninstalling it, send `disable` (or create
+`uninstall` backs up the effective config to `host/backups/` and removes the two vwagent lines. It leaves
+the files in `ur0:tai/` and `ux0:data/vwagent/` in place. Reboot to unload the agent, then delete
+`ur0:tai/vwagent.skprx`, `ur0:tai/vwagent.suprx`, `ur0:tai/vwagent/` and `ux0:data/vwagent/` if you want
+them gone. To switch the agent off without uninstalling it, send `disable` (or create
 `ux0:data/vwagent/disabled`) and reboot.
 
-### install.py options
+### install.py commands and options
+
+| command | does |
+|---|---|
+| `status` | effective config and its vwagent lines, the loader record, the agent's `hello` |
+| `install` | first install (default `--port 1337`) |
+| `migrate` | 0.3.0 fixed pair to A/B loader |
+| `update` | new build into the inactive slot, reboot, confirm, commit |
+| `commit` / `rollback` | finish or undo a pending slot by hand (`rollback` writes the record itself when no 0.4.0 agent answers) |
+| `recover` | finish or undo replacements interrupted between their renames (`*.vwaold` left) |
+| `restore-legacy BACKUP_DIR` | put a backed-up fixed pair back (no loader) |
+| `uninstall` | remove the config lines (default `--port 1337`) |
 
 | option | default |
 |---|---|
 | `--host H` | `VWA_HOST` environment variable, else the first line of `host/.vwa_host`, else the placeholder `192.168.1.100` |
-| `--port P` | 1338 for `update`, 1337 for `install` and `uninstall` |
+| `--port P` | 1337 for `install` and `uninstall`, 1338 otherwise |
+| `--out DIR` | `out/` (needs `build-manifest.json`) |
+| `--no-reboot` | stop before rebooting |
+| `--allow-dirty` | accept a build of uncommitted sources |
+| `--health-timeout S` | 150: how long to wait for the new agent to be confirmed |
+
+`install.py` uses the pairing key from `VWA_KEY` / `host/.vwa_key` on port 1338 if there is one.
 
 ## Command server reference (port 1339)
 
@@ -261,12 +378,21 @@ Connect with TCP to port 1339 and send one command per line (`\n` or `\r\n`). Ea
 one reply line:
 
 - success: `OK <text or JSON>`
-- failure: `ERR <message>`
-- binary data: `OK <nbytes> <JSON>` followed by exactly `nbytes` bytes of payload.
+- failure: `ERR <message>`; errors added in 0.4.0 start with a code: `ERR E_<CODE> <text>`
+- binary data: `OK <nbytes> <JSON>` followed by exactly `nbytes` bytes of payload (`capture` then sends
+  one more line, see [capture](#capture)).
 
-Command names are case-sensitive (lower case). Arguments are separated by spaces. Lines longer than
-1023 bytes are dropped; a command line is cut at 511 bytes. A session can stay idle for up to one hour
-(socket timeout 900 s; `vwa.py` reconnects on its own). At most 6 sessions run at once; a 7th connection gets `ERR too many sessions`.
+A line may start with a request id, `@<nonce>.<seq> <command>` (see
+[Requests, outcomes and retries](#requests-outcomes-and-retries)).
+
+Command names are case-sensitive (lower case). Arguments are separated by spaces. A line is at most 1023
+bytes; a longer line is discarded **through its newline** and answered with `ERR E_LINE_TOO_LONG` (0.3.0
+executed its tail as a command). A line with a NUL byte gets `ERR E_BAD_LINE`; a partial line at
+disconnect is never executed. Every argument is parsed strictly: trailing junk, numbers out of range
+(overflow included), empty or unknown button names and a zero button mask are errors, never clamped or
+ignored. A session can stay idle for up to 900 s (socket timeout; `vwa.py` reconnects on its own before a
+mutation when its connection was idle for 600 s or was closed). At most 6 sessions run at once; a 7th
+connection gets `ERR too many sessions`.
 Commands in one session run one after the other; `press`, `touch` and `swipe` reply only when the input
 is finished.
 
@@ -276,17 +402,30 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 
 | command | arguments | reply | notes |
 |---|---|---|---|
+| `hello` | | `OK <JSON>` | Protocol 2 handshake (0.4.0): `agent`, `version`, `proto` (2), `build`, `boot_id` (random per agent start), `uptime_ms`, `nonce` (challenge for `auth`), `auth` (`anon` scopes, this session's scopes, store state), `kernel` (api, ok, build, fw, fw_validated), `loader` (slot booted, active, pending, failed, reason; `null` without the loader), `health`, `caps`. 0.3.0 answers `ERR unknown command 'hello'`: that is how clients tell the two apart. |
+| `auth` | `ID CNONCE HMAC` | `OK {"id","scopes","proof"}` | Authenticate with a paired key, after `hello`. See [Access control](#access-control). |
+| `caps` | | `OK <JSON>` | Capabilities only (also part of `hello`). See [Capabilities and firmware](#capabilities-and-firmware). |
+| `stats` | | `OK <JSON>` | Counters for overhead measurements: sessions, lines, bytes in/out per server, CPU time (`runClocks`) of the agent's threads and of finished sessions, keep-awake ticks, gesture sweeps, log lines written/deferred/dropped and file writes, request-id table and ownership counters. |
+| `req` | `NONCE.SEQ` | `OK {"id","state","boot_id"[,"reply"]}` | Outcome of an earlier request: `done` (with the stored reply line), `running`, `never-seen`, `evicted`, `unknown-client`. Read-only. |
+| `own` | `[status]` \| `acquire HOLDER [TTL]` \| `use TOKEN` \| `renew TOKEN [TTL]` \| `release TOKEN` \| `break` | see [Ownership](#ownership) | Exclusive run/control ownership. |
+| `capture` | `[X Y W H] [step N]` | `OK <nbytes> <JSON>` + pixels + `END ...` | Region capture with consistency checks. See [capture](#capture). |
+| `measure` | `[on \| off \| status]` | `OK ...` | Measurement mode: log lines go to an 8 KiB RAM buffer instead of the memory card (written when the mode ends; overflow is counted as dropped). `on`/`off` need control scope and ownership. |
+| `update` | `[status]` \| `stage a\|b KSIZE:KCRC USIZE:UCRC` \| `commit` \| `rollback` | `OK <JSON>` | Talks to the A/B loader. `stage` makes the loader re-check the slot's files on the card. Maintenance scope + ownership. See [Update design](#update-design). |
+| `pair` | `ID SCOPES [LABEL]` | `OK {"id","scopes","secret"}` | Creates a key (maintenance scope). The secret is shown once and never stored for replay. |
+| `keys` | | `OK {"anon","keys":[...]}` | Lists key ids, scopes and labels (never secrets). Maintenance scope. |
+| `revoke` | `ID` | `OK revoked ID` | Removes a key. Refused for the last maintenance key while unauthenticated sessions lack maint. |
+| `authmode` | `[legacy \| observe \| enforce]` | `OK ...` | Scopes of unauthenticated sessions: all (legacy, default), observe, none. Changing it needs an authenticated maintenance session. |
 | `ping` | | `OK pong <version> kernel=<0\|1>` | `kernel=1` if the kernel module answered with the expected API version. |
 | `help` | | `OK <list of command names>` | |
 | `state` | | `OK <JSON>` | See [state](#state). |
 | `screenshot` | | `OK <nbytes> <JSON>` + pixels | See [screenshot](#screenshot). |
-| `launch` | `TITLEID [keep]` | `OK launched <TITLEID>` | Title ID must be 9 characters (made upper case). Without `keep`, all other running apps are closed first (`sceAppMgrDestroyOtherApp`, then 0.8 s wait). Launches with `sceAppMgrLaunchAppByUri` on `psgm:play?titleid=<TITLEID>`, first with flags `0xFFFFF`, then `0x20000`. Error: `ERR launch 0x<code>`. Replies once the launch was requested, not when the app is up. |
+| `launch` | `TITLEID [keep]` | `OK launched <TITLEID>` | Title ID must be 9 characters A-Z/0-9 (made upper case). Without `keep`, all other running apps are closed first (`sceAppMgrDestroyOtherApp`, then 0.8 s wait). Launches with `sceAppMgrLaunchAppByUri` on `psgm:play?titleid=<TITLEID>`, first with flags `0xFFFFF`, then `0x20000`. Error: `ERR launch 0x<code>`. Replies once the launch was requested, not when the app is up (`Agent.launch` waits until it is running). |
 | `close` | `[TITLEID]` | `OK closed` | With a title ID: `sceAppMgrDestroyAppByName`. Without: closes all apps (`sceAppMgrDestroyOtherApp`). Error: `ERR close 0x<code>`. Replies before the app is gone. |
 | `uri` | `<uri>` | `OK 0x<ret>` | `sceAppMgrLaunchAppByUri(<uri>)`, flags `0xFFFFF`, then `0x20000`. Error: `ERR 0x<code>`. |
-| `press` | `BUTTONS [ms]` | `OK 0x<mask> <ms>ms hooks=0x<hooks>` | Holds the buttons for `ms` (default 120, clamped to 20..60000) and replies 50 ms after release. |
+| `press` | `BUTTONS [ms]` | `OK 0x<mask> <ms>ms hooks=0x<hooks>` | Holds the buttons for `ms` (default 120, 1..60000, raised to at least 20) and replies 50 ms after release. A value above 60000 is an error. |
 | `hold` | `BUTTONS [ms]` | same as `press` | Same as `press` but replies at once. A later `press`/`hold` replaces the current one. |
 | `release` | | `OK released` | Ends a `hold` early. |
-| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. |
+| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. On firmware other than 3.74: `ERR E_UNVALIDATED` (see [Capabilities and firmware](#capabilities-and-firmware)). |
 | `swipe` | `X0 Y0 X1 Y1 [ms] [hold] [pre] [back]` | `OK front (X0,Y0)->(X1,Y1) <pre>+<ms>+<hold>ms hooks=0x<hooks>` | Finger rests `pre` ms (default 150, max 5000) on the start point, moves to the end point over `ms` (default 300, max 10000), stays `hold` ms (default 50, max 60000), lifts. See the timing note below. |
 | `screen` | `on` \| `off` | `OK 0x<ret>` | `off`: `scePowerRequestDisplayOff`. Anything else (or nothing): `scePowerRequestDisplayOn`. Error: `ERR 0x<code>`. |
 | `screen hold` | `[SECONDS]` | `OK <seconds left>` | Screen-on lease: turns the screen on and keeps it on for at least SECONDS (max 3600). Leases only extend: the screen stays on until the latest one expires, and no client can end another's. While a lease runs, every command extends it to at least 120 s from then. Without SECONDS, returns the seconds left. See [Power policy](#power-policy). |
@@ -300,7 +439,8 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `touchrec` | `start` \| `stop` \| `get` | `start`/`stop`: `OK <entries>`; `get`: `OK <nbytes> {"n":<n>,"entry":368}` + entries | See [touchrec](#touchrec). |
 | `quit` | | `OK bye` | Closes the session. |
 
-Unknown commands get `ERR unknown command '<name>'`. Commands that need the kernel module (`press`,
+Unknown commands get `ERR unknown command '<name>'`. Scope and ownership refusals: `ERR E_SCOPE needs <scope>`,
+`ERR E_OWNED {holder...}`; both are answered before anything runs. Commands that need the kernel module (`press`,
 `hold`, `touch`, `swipe`, `touchrec`, `screenshot`) fail with an `ERR` if it is missing or its API
 version does not match.
 
@@ -324,8 +464,10 @@ Example (formatted):
 
 ```json
 {
-  "version": "0.2.9",
-  "kernel": 6,
+  "version": "0.4.0",
+  "build": "1a2b3c4d5e6f",
+  "boot_id": "9f8e7d6c5b4a3210",
+  "kernel": 7,
   "uptime_ms": 183402,
   "battery": 87,
   "charging": 1,
@@ -336,7 +478,11 @@ Example (formatted):
   "fb": {"pid": 65581, "w": 960, "h": 544, "pitch": 960, "format": 0, "vblank": 10802},
   "apps": [{"titleid": "VITASHELL", "pid": 65803, "appid": 1}],
   "ux0": {"free": 21474836480, "total": 31914983424},
-  "ftp_sessions": 0
+  "ftp_sessions": 0,
+  "cmd_sessions": 1,
+  "measure": false,
+  "health": {"healthy": true, "threads": true, "net": "0x00000000", "ftp": true, "cmd": true},
+  "owner": {"held": false, "gen": 0}
 }
 ```
 
@@ -352,7 +498,12 @@ Example (formatted):
 | `fb` | framebuffer on screen: owner pid, width, height, pitch, pixel format, vblank count. `null` without the kernel module. |
 | `apps` | running apps (`sceAppMgrGetRunningAppIdListForShell`, at most 16): title ID, pid, app id |
 | `ux0` | free and total bytes on `ux0:`; missing if the query failed |
-| `ftp_sessions` | open FTP sessions |
+| `ftp_sessions`, `cmd_sessions` | open sessions |
+| `build`, `boot_id` | build id of the plugin; random id of this agent start (changes at every boot) |
+| `health` | start-up health (listeners actually up) |
+| `owner` | run/control ownership: held, holder, seconds left |
+
+The JSON is built with a bounded writer: if it would not fit (3 KiB), the reply is `ERR E_INTERNAL reply too large`, never a truncated JSON.
 
 The values in the example are illustrative.
 
@@ -365,8 +516,27 @@ Reply header: `OK <nbytes> {"w":960,"h":544,"format":0,"foreground":"main","vbla
 The screenshot is whatever framebuffer the display is currently showing, from any process. The first
 64 KiB strip is read before the header is sent, so a failure gives an `ERR` line instead of a header:
 `ERR no framebuffer (kernel module ok|missing)`, `ERR bad framebuffer size`, `ERR out of memory`, or
-`ERR framebuffer read 0x<ret> (probe .. map .. row .. out ..)`. If a later strip fails, its bytes are
-sent as zeros so the length stays correct.
+`ERR framebuffer read 0x<ret> E_... (probe .. map .. row .. out ..)`. Every strip is read with the owner
+and geometry of the first one; if a later strip fails, or the framebuffer changed owner or size, the
+agent **closes the connection** (the client sees a short payload and an error). 0.3.0 sent zero-filled
+strips instead. `capture` reports such failures in-band.
+
+### capture
+
+`capture [X Y W H] [step N]`: the region (default: the whole screen) of the framebuffer on screen, every
+`N`th pixel and row (`N` 1..16). The region must lie inside the framebuffer (`ERR E_REGION` otherwise).
+
+```
+OK <nbytes> {"w","h","x","y","rw","rh","step","ow","oh","format","pid","pitch","foreground","vblank","base"}
+<nbytes = ow*oh*4 bytes>
+END {"ok":true,"strips","vblank_first","vblank_last","flips","mixed"}
+```
+
+or, when a strip after the first fails (owner or geometry changed, `E_FB_CHANGED`; buffer gone,
+`E_NO_FB`; read error, `E_FB_READ`): the remaining bytes are sent as zeros to keep the framing, followed by
+`END ERR <code> 0x<ret> {"strips_ok",...}`, and the client must discard the data. `mixed` is true if the
+same owner flipped buffers between strips (the image can combine two frames). `Agent.capture()` checks
+the header, the payload length and the trailer and raises `CaptureError` on any mismatch.
 
 ### touchrec
 
@@ -382,6 +552,141 @@ gesture with an injected one.
   and the newest sample of the call, 144 bytes each, in `SceTouchData` layout.
 
 `Agent.touchrec("get")` decodes the entries into dictionaries.
+
+## Requests, outcomes and retries
+
+A reply can be lost (Wi-Fi drop, timeout) after the agent already ran the command. Repeating a mutation
+blindly can then run it twice (0.3.0's `vwa.py` did that). 0.4.0 fixes this with request ids:
+
+- A client prefixes a mutating command with `@<nonce>.<seq> `: `nonce` is 1-23 characters `[A-Za-z0-9_-]`,
+  fresh for each client instance; `seq` counts 1, 2, 3, ... (gaps allowed). The agent binds the id to the
+  exact command text.
+- The agent remembers the last **64** mutating requests and **16** nonces of this agent run, in RAM.
+  Retention is bounded and **nothing survives a reboot**; `hello`'s `boot_id` changes at every start.
+- The same id again: the stored reply is returned and the command is **not** run again (`E_IN_PROGRESS`
+  while it still runs). The same id with a different command: `E_ID_REUSE`. An id older than what is
+  remembered: `E_EVICTED` (outcome unknown, nothing run). A nonce the agent does not know with `seq` > 1:
+  `E_UNKNOWN_CLIENT` (the agent restarted; nothing run). Read-only commands and binary replies are never
+  stored; `pair` replies (they carry a secret) are never stored.
+- `req <nonce>.<seq>` reports `done` (with the reply), `running`, `never-seen`, `evicted` or
+  `unknown-client`, without running anything.
+
+What this does **not** give: exactly-once beyond the retention window or across a reboot. A request whose
+entry and nonce were both evicted (64 newer mutations and 16 newer clients) and that is retried with
+`seq` 1 would run again.
+
+`vwa.py` (`Agent.call` / `Agent.raw`):
+
+| situation | behaviour |
+|---|---|
+| read-only command, connection fails | retried once on a new connection |
+| mutation, reply arrives | `OK` returned / `ERR` raised as `AgentError` (confirmed failure) |
+| mutation, reply lost, 0.4.0 | **not re-sent**; reconnects and asks `req`: `done` gives the confirmed reply (success or failure), `running` is polled; `never-seen` is checked again 1 s later; anything else raises `OutcomeUnknown` (`.req_id`, `.state`) |
+| mutation, reply lost, agent restarted meanwhile | `OutcomeUnknown(state="restarted")` |
+| mutation, reply lost, 0.3.0 | `OutcomeUnknown` at once (no ids) |
+| `E_UNKNOWN_CLIENT` | nothing ran: the client takes a new nonce and sends the command as a new request |
+| connection idle >= 600 s or closed by the agent | reconnects **before** sending a mutation |
+
+`Agent.retry(exc)` re-sends an `OutcomeUnknown` request with its **original** id, on explicit request
+only: the agent runs it only if it never ran. It refuses when the agent restarted or forgot the id.
+CLI: exit status 3 for an unknown outcome.
+
+**Completion.** `launch` waits until the title is in the running list, `close` until it is gone from the
+list and the screen, `reboot` until an agent answers from a **new** boot (`boot_id`, or uptime on 0.3.0);
+otherwise `CompletionTimeout` (an `AgentError` and a `TimeoutError`). All deadlines use a monotonic clock.
+
+### Ownership
+
+One controller at a time can hold the console: `own acquire <holder> [ttl]` (ttl 5..600 s, default 60)
+returns a token. While it is held, global mutations from sessions that did not present the token are
+refused with `ERR E_OWNED {"held":true,"holder":..,"left_s":..}`: `launch close uri press hold release
+touch swipe reboot disable enable`, `screen off`, `keepawake 0 force`, `touchrec start|stop`, `measure
+on|off`, `update stage|commit|rollback`, `pair revoke authmode`, and FTP writes that need maintenance scope.
+Read-only commands and screen leases stay open to everyone. Nobody holding it means 0.3.0 behaviour.
+
+- renew: `own renew TOKEN [ttl]`; a lapsed ownership is simply free again (checked lazily);
+- cancel: `own release TOKEN`;
+- other connections of the holder: `own use TOKEN` (commands), `SITE OWN TOKEN` (FTP);
+- operator recovery: `own break` (maintenance scope), or a reboot (RAM only).
+
+`Agent.control(holder, ttl)` is a context manager: it acquires, renews from a background thread on its own
+connection, re-presents the token after reconnects, and releases at the end.
+
+### Jobs
+
+`vwa.py job run SPEC.json [--journal J] [--retry-unknown]` runs a bounded test job: at most 64 steps from
+a fixed list (`upload`, `launch`, `wait_file`, `wait_exit`, `wait_foreground`, `collect`, `close`,
+`press`, `screenshot`, `sleep`), remote paths only under `/ux0:/` (not `ux0:tai` or the agent's own
+data), waits at most 4 h. There is no shell or arbitrary command. The journal records each step's
+status and structured errors; a re-run skips finished steps, resumes transfers, and for an interrupted
+`launch`/`close`/`press` checks the console's state instead of repeating it (`--retry-unknown` to send it
+again on purpose).
+
+## Access control
+
+Off by default ("legacy": every client has every scope, as 0.3.0). It covers both ports.
+
+**Scopes:** `observe` (state, captures, FTP reads), `control` (input, launch/close, reboot, FTP writes
+outside system paths), `maint` (update, access changes, FTP writes to `ur0:`, `ux0:tai`,
+`ux0:data/vwagent`, `os0:`, `vs0:` and other system devices). The credential store
+`ux0:data/vwagent/auth/` can never be read or written over FTP, whatever the scope.
+
+**Enrolment and migration** (deliberate, never automatic):
+
+```sh
+python host/vwa.py pair ci all "build box" --save host/.vwa_key      # 32-byte key, shown once
+python host/vwa.py authmode observe      # now: unauthenticated clients may only observe
+python host/vwa.py authmode enforce      # or: nothing without a key
+```
+
+`authmode` must be sent by a session authenticated with a maintenance key (so the key is proven to work
+before others are locked out). `revoke ID` removes a key, but not the last maintenance key while
+unauthenticated sessions lack maint. `authmode legacy` goes back.
+
+**Credential storage:** console: `ux0:data/vwagent/auth/keys.txt` (written as `.new`, read back, renamed),
+holding the secrets in hex. Host: `VWA_KEY=ID:HEX`, or the file `VWA_KEY_FILE` / `host/.vwa_key` (git
+ignores it). A store that exists but cannot be parsed makes the agent **fail closed** (no scopes) until
+recovered.
+
+**Login:** command port: `hello` gives a fresh nonce; `auth ID CNONCE HMAC` with
+`HMAC = HMAC-SHA256(secret, "vwa1|cmd|<nonce>|<cnonce>|<ID>")`; the reply's `proof` is
+`HMAC-SHA256(secret, "vwa1-proof|cmd|...")`, which `vwa.py` checks (the console proves it has the key).
+One try per challenge, 300 ms delay after a failure. FTP: `USER <ID>` answers `331 vwa1 <nonce>`; `PASS
+vwa1:<cnonce>:<hmac>` with context `ftp`; `230 ... proof <hex>`. Any other USER/PASS gets the
+unauthenticated scopes (`530` when those are none).
+
+**Recovery** needs physical access: L + R + Triangle at start, or the file `ux0:data/vwagent/auth_reset`
+(see [Safety](#safety)).
+
+**Threat model, honestly.** This keeps other devices on the LAN without the key from controlling or
+reading the console, and a recorded login cannot be replayed (fresh nonces). It does **not** encrypt
+anything: commands, replies, screenshots and files travel in plaintext, so anyone who can see the traffic
+sees them, and an active attacker on the path can take over an authenticated TCP session after login. The
+secret itself crosses the network once, in the `pair` reply. HMAC-SHA256 is implemented in the plugin
+(`plugin/sha256.c`, tested against NIST and RFC 4231 vectors); SceShell offers no TLS to build on.
+
+## Capabilities and firmware
+
+`hello` (and `caps`) report what this agent can do, so clients do not guess from version numbers:
+
+```json
+{"capture":{"v":2,"enabled":true,"roi":true,"step":true,"consistency":"owner+geometry","validated":true},
+ "input":{"buttons":true,"validated":true},
+ "touch":{"enabled":true,"validated":true,"override":false,"driver_cb":1,"remote_play":"unsupported"},
+ "tracing":{"touchrec":true,"io_trace":false},
+ "maintenance":{"ftp_hash":"sha256","ftp_publish":true,"ftp_resume":true,"loader":true,"update":"ab-loader"},
+ "ids":{"entries":64,"clients":16},"ownership":true,"measure":true,"auth":"hmac-sha256"}
+```
+
+**Only firmware 3.74 is validated.** The kernel module reads the firmware version; on any other version
+touch injection is refused (`E_UNVALIDATED`, in the plugin and again in the kernel module) because it
+depends on 3.74's SceTouch internals. Creating `ux0:data/vwagent/allow_unvalidated` on the console lifts
+this at your own risk. Captures and buttons use documented exports and stay on, reported with
+`validated:false`.
+
+**Remote Play.** The touch injection uses SceTouch's Remote Play ("ctrlp") callback slot. Coexistence
+with an active PS4 Remote Play session has **not** been tested; it is reported as `unsupported` until
+hardware gate 8 (`host/hwgates/g8_remote_play.py`) passes.
 
 ## Host tools: vwa.py
 
@@ -406,7 +711,15 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | command | does |
 |---|---|
 | `ping` | prints `pong <version> kernel=<0\|1>` |
+| `hello` / `caps` / `stats` | prints the handshake, capabilities or counters (0.4.0) |
 | `state` | prints the `state` JSON, indented |
+| `capture X Y W H [step] [out.png]` | region capture; prints header, trailer and byte count |
+| `running` | running title ids |
+| `own ...`, `req ID` | ownership and request lookup, as the server commands |
+| `pair ID SCOPES [LABEL] [--save FILE]`, `keys`, `revoke ID`, `authmode [...]` | access control |
+| `measure on\|off\|status` | measurement mode |
+| `hash REMOTE` | SHA-256 of a remote file, computed on the console |
+| `job run SPEC.json [--journal J] [--retry-unknown]`, `job status J` | bounded test jobs |
 | `screenshot [out.png]` | saves a PNG (default name `vita_<YYYYMMDD_HHMMSS>.png`) and prints the name and info |
 | `launch TITLEID [keep]` | launches an app; without `keep` other apps are closed first |
 | `close [TITLEID]` | closes one app or all apps, then waits up to 10 s until it is gone from the running list and the screen |
@@ -425,13 +738,14 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | `disable` / `enable` | as the server commands |
 | `log-tail [n]` | prints the last `n` lines (default 30) of `ux0:data/vwagent/log.txt` |
 | `ls PATH` | lists a directory (`d` marks directories); default `/` lists the devices |
-| `get REMOTE [LOCAL]` | downloads a file (default local name: the remote base name) |
-| `put LOCAL REMOTE` | uploads a file |
+| `get REMOTE [LOCAL]` | downloads a file, streamed and resumable (default local name: the remote base name); prints the transfer stats |
+| `put LOCAL REMOTE` | uploads a file, streamed, resumable, verified and published by rename; prints the stats |
 | `rm PATH` | deletes a file |
 | `mkdir PATH` | creates a directory (no error if it exists) |
 | `raw "COMMAND LINE"` | sends any command-server line and prints the reply after `OK` |
 
-Errors print `error: <message>` and exit with status 1. Remote paths use the FTP path style
+Global options before the command: `--host IP`, `--key ID:HEX` or `--key-file F`. Errors print
+`error: <message>` and exit with status 1; an unknown outcome prints `outcome unknown: ...` and exits 3. Remote paths use the FTP path style
 `/ux0:/data/file`.
 
 Examples:
@@ -470,17 +784,27 @@ a.screenshot_png("after.png")
 ```
 
 The `Agent` keeps one command connection open and opens a new FTP connection for each file operation.
+On connect it sends `hello`; an agent that does not know it is treated as 0.3.0 (protocol 1: no ids, no
+captures, no ownership, FTP without HASH), so the same client drives both.
 
 | method | returns | does |
 |---|---|---|
-| `Agent(host=VWA_HOST, timeout=15)` | | Client for one console. `timeout` is the default socket timeout in seconds. |
-| `connect()` / `close_conn()` | | Open / close the command connection (normally automatic). |
-| `raw(line, timeout=None)` | reply text after `OK ` | Sends one command line. Raises `AgentError(reply)` on `ERR`. On a connection error it reconnects and sends the line once more. |
+| `Agent(host=VWA_HOST, timeout=15, key=None)` | | Client for one console. `timeout` is the default socket timeout in seconds. `key`: `(id, secret)`, `None` to load one from `VWA_KEY` / `host/.vwa_key`, `False` for none. |
+| `connect()` / `close_conn()` / `probe()` | | Open / close the command connection (normally automatic); `probe()` returns the protocol (2 or 1). |
+| `raw(line, timeout=None)` | reply text after `OK ` | Sends one command line. Raises `AgentError(reply)` on `ERR` and `OutcomeUnknown` if a mutation's reply was lost and could not be resolved (see [Requests, outcomes and retries](#requests-outcomes-and-retries)). Never re-sends a mutation. |
+| `call(line, timeout=None)` | `(ok, text)` | As `raw` without raising on `ERR`. |
+| `retry(exc)` | `(ok, text)` | Explicit re-send of an `OutcomeUnknown` under its original id. |
+| `hello()` / `caps()` / `stats()` / `req(id)` | dict | 0.4.0 handshake, capabilities, counters, request status. |
+| `control(holder=None, ttl=60)` | context manager | Exclusive ownership while the block runs (see [Ownership](#ownership)). `own_acquire()`, `own_release()`, `own_status()` for manual use. |
+| `capture(x, y, w, h, step=1)` | `(header, bytes, end)` | Region capture, validated (header vs payload length, trailer). `CaptureError` otherwise. |
+| `measure(on=None)` | | Measurement mode on/off/status. |
+| `upload(src, remote)` / `download(remote, local)` | stats dict | Streamed transfers: resume after a break (prefix checked with `SITE HASH`), SHA-256 verification (size on 0.3.0), publish by rename (the old file stays if anything fails). `StorageFull` on a full card. |
+| `file_hash(remote)` | hex | SHA-256 computed on the console. |
 | `ping()` | str | `pong <version> kernel=<n>` |
 | `state()` | dict | The `state` JSON. |
 | `running()` | list of str | Title IDs of running apps. |
-| `launch(titleid, keep_others=False)` | str | `launch`. |
-| `close(titleid="", wait=10)` | str | Closes one or all apps and waits up to `wait` s until they left the running list and the screen. Returns `"nothing to close"` if nothing matched. |
+| `launch(titleid, keep_others=False, wait=20)` | str | `launch`, then waits until the title runs (`CompletionTimeout` otherwise; `wait=0` to skip). |
+| `close(titleid="", wait=10)` | str | Closes one or all apps and waits up to `wait` s until they left the running list and the screen (`CompletionTimeout` otherwise). Returns `"nothing to close"` if nothing matched. |
 | `press(buttons, ms=120)` | str | `press`. |
 | `hold(buttons, ms)` | str | `hold`. |
 | `release()` | str | `release`. |
@@ -488,28 +812,30 @@ The `Agent` keeps one command connection open and opens a new FTP connection for
 | `swipe(x0, y0, x1, y1, ms=300, hold=50, back=False, pre=150)` | str | Sends `swipe x0 y0 x1 y1 ms hold pre [back]`: rest `pre` ms on the start point, move over `ms`, hold `hold` ms at the end. Returns after the finger lifts. |
 | `screenshot()` | `(info dict, bytes)` | Raw screenshot: header JSON and `w*h*4` pixel bytes. |
 | `screenshot_png(path)` | info dict | Saves a PNG (alpha forced to 255). Warns if the pixel format is not 0. |
-| `lock_screen_showing()` | bool | True if `foreground` is `main`, the screen is 960 wide, and the pixels listed in `host/lockscreen_sig.json` (the lock screen's peel corner, independent of the wallpaper) match within an average difference of 20. |
+| `lock_screen_showing(stats=None)` | bool | True if the framebuffer owner is `main`, the screen is 960 wide, and the pixels listed in `host/lockscreen_sig.json` (the lock screen's peel corner, independent of the wallpaper) match within an average difference of 20. On 0.4.0 only the signature's bounding box is captured (`capture` of 36x85 pixels: 12 KB instead of 2 MB); 0.3.0 needs a full screenshot. `stats` receives the method and the bytes moved. |
 | `unlock()` | bool | Sends `screen on`, waits 1.5 s; if the lock screen is showing, swipes from (915,130) to (700,475) over 300 ms (the path of a recorded real peel) and polls for up to 5 s. True if unlocked, False if it was not locked; raises `AgentError` if it is still locked. |
 | `keepawake(mode=None)` | int | Reads or sets the base power mode (`1`, or `"0 force"`). Do not save and restore it around a test. |
 | `screen_hold(seconds)` | int | `screen hold`: turns the screen on and keeps it on for at least `seconds`. Returns the seconds left. |
 | `screen_on_lease(seconds=90, renew=30)` | context manager | Keeps the screen on while the block runs: takes a lease, and a background thread renews it every `renew` s on a short-lived connection of its own. The screen turns off again within `seconds` after the block ends or the process dies. Also renews across a `reboot()`. |
 | `log(text)` | str | `log`. |
 | `touchrec(action)` | int or list | `"start"` / `"stop"` return the entry count; `"get"` returns decoded entries (`now`, `n`, `injecting`, `ts`, `first`, `newest`, each sample with `ts`, `status`, `num`, `reports` and `raw` hex). |
-| `reboot(wait=True, timeout=180)` | seconds or None | Sends `reboot`. With `wait`, sleeps 75 s (`BOOT_QUIET_S`) without contacting the console, then `wait_up(timeout)`. |
-| `wait_up(timeout=180)` | seconds | Polls `ping` every 3 s until it answers. Raises `TimeoutError`. |
+| `reboot(wait=True, timeout=180)` | seconds or None | Sends `reboot` (a lost reply is expected and not chased). With `wait`, sleeps 75 s (`BOOT_QUIET_S`) without contacting the console, then `wait_up(timeout)`, then checks that the agent answers from a new boot (`CompletionTimeout` otherwise). |
+| `wait_up(timeout=180)` | seconds | Polls `ping` every 3 s until it answers. Raises `CompletionTimeout` (a `TimeoutError`). |
 | `wait_foreground(titleid, timeout=30, present=True)` | seconds | Polls `state` every 0.5 s until `foreground` is (or with `present=False`, is not) `titleid`. |
 | `wait_app_exit(titleid, timeout=600, poll=1.0)` | seconds | Waits until `titleid` is no longer running. |
 | `ftp(attempts=6)` | `ftplib.FTP` | Logged-in FTP session on port 1338, retried with growing delays. |
-| `get(remote, local=None)` | bytes | Downloads a file; also writes it to `local` if given. |
-| `put(local_or_bytes, remote)` | int | Uploads a file or a `bytes` object; returns the size. |
+| `get(remote, local=None)` | bytes | Downloads a file; with `local`, streams it to disk via `download()` first. |
+| `put(local_or_bytes, remote)` | int | Uploads a file or a `bytes` object via `upload()`; returns the size. |
 | `exists(remote)` | bool | `SIZE` succeeds. |
 | `rm(remote)` | | Deletes a file. |
 | `mkdir(remote)` | | Creates a directory; ignores "already exists" (`0x80010011`). |
 | `ls(remote)` | list of dict | `{name, dir, size}` per entry. |
 | `wait_file(remote, timeout=600, poll=2.0)` | seconds | Waits until a file exists. |
 
-Module level: `AgentError`, `write_png(path, w, h, rgba)`, `DEFAULT_HOST`, `CMD_PORT` (1339),
-`FTP_PORT` (1338), `BOOT_QUIET_S` (75).
+Module level: `AgentError`, `OutcomeUnknown`, `CompletionTimeout`, `StorageFull`, `CaptureError`,
+`JobError`, `Job`, `is_read_only(line)`, `write_png(path, w, h, rgba)`, `DEFAULT_HOST`, `CMD_PORT`
+(1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75). `Agent.io` counts the bytes moved on both ports
+(host-side record).
 
 ## FTP server (port 1338)
 
@@ -518,9 +844,9 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 
 | command | behaviour |
 |---|---|
-| `USER`, `PASS` | Any user name and password are accepted (`331`, `230`). |
+| `USER`, `PASS` | Without access control any user name and password are accepted (`331`, `230`). Key login: `USER <id>` -> `331 vwa1 <nonce>`, `PASS vwa1:<cnonce>:<hmac>` (see [Access control](#access-control)). Every path is checked against the session's scopes (`530`, `550 Access denied`). |
 | `SYST` | `215 UNIX Type: L8` |
-| `FEAT` | Lists `SIZE`, `MDTM`, `REST STREAM`, `UTF8`. |
+| `FEAT` | Lists `SIZE`, `MDTM`, `REST STREAM`, `UTF8`, `HASH SHA-256*`, `SITE PUBLISH`, `SITE HASH`, `SITE OWN`. |
 | `OPTS`, `TYPE`, `MODE`, `STRU`, `NOOP`, `ALLO` | `200 OK`, ignored. Transfers are always binary. |
 | `PWD`, `XPWD` | Current directory. |
 | `CWD`, `XCWD`, `CDUP` | Changes directory if it can be opened. |
@@ -529,21 +855,27 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 | `PORT`, `EPRT` | `502`: active mode is not supported. |
 | `LIST [-options] [path]` | `perms 1 vita vita size Mon dd hh:mm name` lines (no year). Options starting with `-` are skipped. At `/`, lists the devices that can be opened (`ux0:`, `ur0:`, `uma0:`, `imc0:`, `xmc0:`, `grw0:`, `gro0:`, `os0:`, `pd0:`, `sa0:`, `tm0:`, `ud0:`, `vd0:`, `vs0:`, `uw0:`, `host0:`, `sd0:`). |
 | `NLST [path]` | Names only. |
-| `RETR` | Download. Honours `REST`. |
-| `STOR` | Upload; truncates, unless `REST` was given (then writes from that offset without truncating). |
+| `RETR` | Download. Honours `REST` (`554` if beyond the end). |
+| `STOR` | Upload; truncates, unless `REST` was given: then the offset must equal the current file size (verified resume, `554` otherwise) and writing continues there. `452` when the card is full (also on a short write), `451` on other write errors, `426` when the data connection breaks. |
 | `APPE` | Upload, appending. |
-| `REST n` | Offset for the next `RETR` or `STOR`. |
+| `REST n` | Offset for the next `RETR` or `STOR`; decimal only (`501` otherwise). |
+| `HASH path` | `213 SHA-256 0-<size> <hex> <path>`, computed on the console. |
+| `SITE HASH off len path` | SHA-256 of a range (`len` 0 = to the end), for resume checks. |
+| `SITE PUBLISH tmp dest [sha256]` | Replace `dest` by `tmp`: checks the hash first (if given), moves `dest` to `dest.vwaold`, renames `tmp` to `dest`, puts the old file back if that fails, deletes `.vwaold`. Paths without spaces. |
+| `SITE OWN token` | Present the ownership token for maintenance writes. |
 | `SIZE`, `MDTM` | File size; modification time as `YYYYMMDDhhmmss`. |
 | `DELE`, `MKD`/`XMKD`, `RMD`/`XRMD` | Delete file, create / remove directory. Errors include the Vita error code, for example `550 Cannot create directory (0x80010011)` if it exists. |
 | `RNFR`, `RNTO` | Rename (`sceIoRename`). |
 | `QUIT` | Closes the session. |
-| anything else | `502 Command not implemented` (no `ABOR`, `STAT`, `HELP`, `SITE`, `MLSD`, ...). |
+| anything else | `502 Command not implemented` (no `ABOR`, `STAT`, `HELP`, `MLSD`, ...). |
 
 Quirks:
 
 - Passive mode only, and only one transfer at a time per session.
 - Commands are case-insensitive. Paths are resolved against the current directory with `.` and `..`
-  folded; a path can be at most 511 characters.
+  folded; a path longer than 511 characters is refused with `501 Path too long` (0.3.0 cut it, which could
+  turn a long path into a different, shorter one). An over-long command line is discarded through its
+  delimiter (`500 Line too long`).
 - File permissions, owner (`vita`) and link count in `LIST` are fixed values.
 - At most 4 sessions; a 5th gets `421 Too many sessions`. The control connection times out after 600 s
   idle, a data connection after 60 s.
@@ -556,9 +888,14 @@ Quirks:
 
 | path | what |
 |---|---|
-| `ur0:tai/vwagent.skprx` | kernel module |
-| `ur0:tai/vwagent.suprx` | SceShell plugin |
-| `ur0:tai/config_pre_vwagent.txt` | `config.txt` before the first `install.py install` |
+| `ur0:tai/vwagent.skprx` | the A/B loader (0.3.0 installs: the kernel module) |
+| `ur0:tai/vwagent.suprx` | SceShell plugin (copied from the booted slot by the loader) |
+| `ur0:tai/vwagent/{a,b}/`, `rec0.txt`, `rec1.txt`, `boot.txt` | slots, update record, loader boot log (see [Update design](#update-design)) |
+| `ur0:tai/config_pre_vwagent.txt` | `config.txt` before a 0.3.0-era `install.py install` |
+| `ux0:data/vwagent/auth/keys.txt` | credential store (never reachable over FTP) |
+| `ux0:data/vwagent/auth_reset` | create it to reset access control at the next start |
+| `ux0:data/vwagent/auth.reset<N>/` | credential stores moved aside by a reset |
+| `ux0:data/vwagent/allow_unvalidated` | allow touch injection on firmware other than 3.74 |
 | `ux0:data/vwagent/log.txt` | agent log; each line is stamped with seconds since boot (`[  183.402] ...`). Rotated to `log.old.txt` at 512 KiB. |
 | `ux0:data/vwagent/disabled` | if present, the plugin stays dormant |
 | `ux0:data/vwagent/starts` | count of starts that did not reach 60 s |
@@ -611,8 +948,10 @@ These were learned the hard way while building and using vwagent.
 - **Poll in short steps.** Commands like `launch` and `close` reply when the request was made, not when
   the app is up or gone. Poll `state` in short intervals (the helpers use 0.3 to 3 s) with an overall
   timeout instead of sleeping for a long fixed time, and keep each command's own timeout short.
-- **`raw()` resends once on a connection error.** If the connection drops mid-command, `Agent.raw`
-  reconnects and sends the same line again, so a command can in rare cases run twice.
+- **A lost reply is not a failure.** Up to 0.3.0, `Agent.raw` re-sent a command after a connection error,
+  so a command could run twice. Since 0.4.0 it never re-sends a mutation (see
+  [Requests, outcomes and retries](#requests-outcomes-and-retries)); handle `OutcomeUnknown` where it
+  matters.
 - **Git Bash path conversion.** In Git Bash (MSYS) on Windows, arguments like `/ux0:/data/x` are rewritten
   into Windows paths before Python sees them. Set `MSYS_NO_PATHCONV=1`:
   `MSYS_NO_PATHCONV=1 python host/vwa.py get /ux0:/data/vwagent/log.txt`.
@@ -622,9 +961,26 @@ These were learned the hard way while building and using vwagent.
 - **Line endings.** `build.sh` must have LF line endings to run in bash; a Windows checkout with
   automatic CRLF conversion breaks it.
 - **Kernel API version.** The plugin only uses the kernel module if `vwaKApiVersion()` returns the same
-  `VWA_KERNEL_API` it was built with (logged as `MISMATCH: screenshot/input off` otherwise). Always
-  install the `.skprx` and `.suprx` from the same build, and reboot after an update so the new kernel
-  module is loaded.
+  `VWA_KERNEL_API` it was built with (logged as `MISMATCH or missing: screenshot/input off` otherwise).
+  The A/B slots always hold a matching pair; `install.py update` checks the running kernel module's API and
+  build id before it commits.
+
+## Validation status
+
+0.4.0 was built and tested on the host only; the console was not used while it was written.
+
+| area | host-validated | hardware gate (script in `host/hwgates/`) |
+|---|---|---|
+| line framing, parsers, bounded JSON | C tests (ASAN/UBSAN) | - |
+| gesture publication, wrap-safe expiry, replacement during callback | C tests incl. a 200k-iteration threaded stress (TSAN) | `g2_touch_idle.py` (idle > 75 min after one tap) |
+| screen lease races | C tests (TSAN) | - |
+| request ids, dedup, ownership, auth, FTP path policy | C tests of the real dispatch table; Python mock end-to-end | `g3_wifi_soak.py` (Wi-Fi interruptions), `g9_auth.py` |
+| A/B record and boot decision | C tests + Python port checked against C vectors; mock console with power loss at every install step | `g5_update_rollback.py` (auto and explicit rollback) |
+| identity after update | mock | `g1_identity.py` |
+| captures across transitions | mock | `g4_transitions.py` |
+| ROI lock-screen check, unlock latency | mock | `g6_roi_unlock.py` |
+| overhead, measurement mode | - | `g7_overhead.py` |
+| Remote Play coexistence | - | `g8_remote_play.py` (unsupported until it passes) |
 
 ## License
 

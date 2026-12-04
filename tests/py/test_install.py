@@ -2,7 +2,7 @@
 power loss / crash at every step boundary and inside the file replacement. After each fault the simulated
 console must still boot a working agent (or be recoverable through VitaShell's FTP), and re-running the
 documented command must converge. Run: python -m unittest discover -s tests/py -v"""
-import io, json, os, shutil, sys, tempfile, unittest
+import io, json, os, shutil, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -241,6 +241,7 @@ class Migrate(Base):
                     self.inst(b, hook=hook).migrate()
                 except (Crash, OSError, EOFError, vwa.AgentError, install.InstallError, Exception):
                     pass
+                time.sleep(0.5)             # let a reboot the agent already started finish first
                 self.c.faults.clear()
                 self.c.power_cycle()
                 res = self.converge(b)

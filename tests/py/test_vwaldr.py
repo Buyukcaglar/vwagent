@@ -55,6 +55,18 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual((c.active, c.pending), ("b", "-"))
         self.assertEqual(vwaldr.stage(c, "b", "b", vwaldr.Sums.of(b"x", b"y")), -1)   # never over the running slot
 
+    def test_commit_adopts_running_slot_when_active_damaged(self):
+        r = vwaldr.Rec(seq=3, active="a", slot=[vwaldr.Sums.of(b"k", b"u"), vwaldr.Sums.of(b"k2", b"u2")])
+        slot, w, why, r = vwaldr.decide(r, [False, True])
+        self.assertEqual((slot, why), ("b", "active-damaged-using-other"))
+        self.assertEqual(vwaldr.stage(r.copy(), "a", "b", vwaldr.Sums.of(b"x", b"y")), -1)
+        self.assertEqual(vwaldr.commit(r, "b"), 1)
+        self.assertEqual((r.active, r.pending), ("b", "-"))
+        self.assertEqual(vwaldr.stage(r, "a", "b", vwaldr.Sums.of(b"x", b"y")), 1)
+        f = vwaldr.Rec(seq=3, active="a", failed="b", slot=[vwaldr.Sums.of(b"k", b"u"), vwaldr.Sums.of(b"k2", b"u2")])
+        self.assertEqual(vwaldr.commit(f, "b"), -1)
+        self.assertEqual(vwaldr.REASONS[8], "try-not-recorded-using-active")
+
 
 if __name__ == "__main__":
     unittest.main()

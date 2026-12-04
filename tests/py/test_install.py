@@ -292,6 +292,24 @@ class Update(Base):
         self.c.power_cycle()
         self.assertEqual(self.running(), ("0.4.0", 2))
 
+    def test_damaged_active_slot_is_adopted_by_commit_then_updatable(self):
+        # review finding 8: active slot damaged -> loader boots the other one; before, commit and stage were
+        # both refused and only a host-side record write could repair it
+        self.migrated()
+        b2 = self.build("0.4.1", "new2")
+        self.inst(b2).update()                                     # active a (0.4.1), b keeps 0.4.0
+        self.c.put(f"{mc.LDR_DIR}/a/vwagent.suprx", b"torn")
+        self.c.power_cycle()
+        h = agent(self.c).hello()
+        self.assertEqual((h["version"], h["loader"]["booted"], h["loader"]["active"]), ("0.4.0", "b", "a"))
+        with self.assertRaises(install.InstallError):              # update says what to do instead
+            self.inst(b2).update()
+        self.inst(b2).commit()
+        rec, _ = self.inst(b2).read_record()
+        self.assertEqual((rec.active, rec.pending), ("b", "-"))
+        h = self.inst(b2).update()                                 # slot a can be rewritten again
+        self.assertEqual((h["version"], h["loader"]["booted"]), ("0.4.1", "a"))
+
     def test_restore_legacy_from_backup(self):
         b = self.migrated()
         bk = [d for d in os.listdir(os.path.join(self.tmp, "backups")) if d.endswith("pre-migrate")][0]

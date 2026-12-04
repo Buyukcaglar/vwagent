@@ -84,7 +84,11 @@ static int read_rec(int i, LdrRec *r) {
   return ldr_parse(t, n, r);
 }
 
-/* writes r with seq + 1 into rec<(seq+1) % 2>: the newest valid record is never the one overwritten */
+/* writes r with seq + 1 into rec<(seq+1) % 2>: the newest valid record is never the one overwritten.
+ * The record is synced to the card before this returns 0: boot() records a try (tries 0 -> 1) and only then
+ * loads the pending slot, and that order only protects against a boot loop if the try is on the card when a
+ * crash in the new code happens. A sync error is a write error (the caller then boots the active slot).
+ * *r changes only on success, so the record in RAM always matches the one on the card. */
 static int write_rec(LdrRec *r) {
   LdrRec w = *r;
   w.seq = r->seq + 1;
@@ -96,8 +100,10 @@ static int write_rec(LdrRec *r) {
   SceUID fd = ksceIoOpen(p, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
   if (fd < 0) return fd;
   int k = ksceIoWrite(fd, t, n);
+  int y = k == n ? ksceIoSyncByFd(fd, 0) : 0;
   int c = ksceIoClose(fd);
   if (k != n) return k < 0 ? k : -1;
+  if (y < 0) return y;
   if (c < 0) return c;
   LdrRec back;
   if (read_rec((int)(w.seq & 1), &back) < 0 || back.seq != w.seq) return -2;
@@ -123,6 +129,9 @@ static int sync_plugin(char slot) {
   while ((n = ksceIoRead(in, buf, sizeof(buf))) > 0)
     if (ksceIoWrite(out, buf, n) != n) { ok = 0; break; }
   if (n < 0) ok = 0;
+  /* Best effort: the copy does not have to be durable, every boot compares it with the slot and copies again
+   * if a crash left it torn. A sync error therefore does not fail the boot. */
+  if (ok) ksceIoSyncByFd(out, 0);
   ksceIoClose(in);
   if (ksceIoClose(out) < 0) ok = 0;
   if (!ok) return -3;
@@ -130,12 +139,20 @@ static int sync_plugin(char slot) {
   return 1;
 }
 
+/* load_ret when the module loaded but its module_start did not return SCE_KERNEL_START_SUCCESS: 0x8F0000ss,
+ * ss = the start status. The module manager does not keep a module whose start did not succeed (FAILED or
+ * NO_RESIDENT are unloaded by it); this loader never unloads anything itself: our kernel modules refuse
+ * module_stop, and unloading a module whose start ran partly could free code its hooks still use. */
+#define LDR_E_START(st) ((int)(0x8F000000u | ((unsigned)(st) & 0xFFFFu)))
+
 static int load_slot(char slot) {
   char p[64];
   int status = 0;
   path_of(p, slot, "vwagent.skprx");
   SceUID m = ksceKernelLoadStartModule(p, 0, NULL, 0, NULL, &status);
-  return m < 0 ? m : 0;
+  if (m < 0) return m;
+  if (status != SCE_KERNEL_START_SUCCESS) return status < 0 ? status : LDR_E_START(status);
+  return 0;
 }
 
 static void boot_log(void) {
@@ -189,23 +206,29 @@ static void boot(void) {
     ok[i] = have_rec ? rec.slot[i].set && slot_matches(s, &rec.slot[i]) : slot_exists(s);
   }
   int write = 0, reason = 0;
-  char slot = ldr_decide(&rec, have_rec, ok, &write, &reason);
+  LdrRec next = rec;   /* rec stays what is on the card until a write succeeds (the API reports rec) */
+  char slot = ldr_decide(&next, have_rec, ok, &write, &reason);
   info.reason = reason;
   if (write) {
-    info.write_ret = write_rec(&rec);
-    if (info.write_ret < 0 && slot == rec.pending) {
-      /* the try could not be recorded: trying anyway could repeat forever, so boot the active slot */
-      rec.pending = '-';
+    info.write_ret = write_rec(&next);
+    if (info.write_ret >= 0) rec = next;
+    else if (reason == LDR_R_TRYING) {
+      /* the try could not be recorded: trying anyway could repeat forever, so boot the active slot. The
+       * record (and rec) still says pending: "update rollback" drops it, commit is refused (not booted). */
+      info.reason = LDR_R_TRY_UNRECORDED;
       slot = usable(ok, rec.active);
     }
-  }
+  } else rec = next;
   if (slot) {
     info.sync_ret = sync_plugin(slot);
     info.load_ret = info.sync_ret < 0 ? info.sync_ret : load_slot(slot);
     if (info.load_ret < 0 && have_rec && slot == rec.pending) {
-      /* the new version failed here and now: back to the active slot for this very boot */
-      ldr_fail_pending(&rec);
-      info.write_ret = write_rec(&rec);
+      /* the new version failed here and now: back to the active slot for this very boot. If the rollback
+       * cannot be written, the card still says pending with tries 1, which the next boot rolls back. */
+      LdrRec t = rec;
+      ldr_fail_pending(&t);
+      info.write_ret = write_rec(&t);
+      if (info.write_ret >= 0) rec = t;
       info.reason = LDR_R_ROLLBACK_BADSLOT;
       slot = usable(ok, rec.active);
       if (slot) {
@@ -219,11 +242,86 @@ static void boot(void) {
   boot_log();
 }
 
+/* ---- log-only build (cmake -DVWA_LDR_DRYRUN=ON, build.sh: out/vwagent_ldr_dryrun.skprx) ----
+ * A hardware pre-test of what the loader does at *KERNEL time, without any of its effects: it reads the
+ * records and the slots, makes the boot decision, and checks that ur0:tai/vwagent/ can be written and
+ * synced at that point (a scratch file, removed again). It never writes a record, never copies the plugin
+ * and never loads a module; it exports the loader API, but reports no loader (version 0) and refuses every
+ * change. Result: one line per boot appended to ur0:tai/vwagent/dryrun.txt. Never install it together with
+ * the real loader (both export the same library). */
+#ifdef VWA_LDR_DRYRUN
+#define DRYRUN 1
+#else
+#define DRYRUN 0
+#endif
+
+static int put_kv(char *t, int n, int cap, const char *k, uint32_t v, int hex) {
+  n = ldr_put_s(t, n, cap, k);
+  return ldr_put_u(t, n, cap, v, hex);
+}
+
+static void dry_boot(void) {
+  int md = ksceIoMkdir(VWA_LDR_DIR, 0777);   /* a 0.3.0 install has no ur0:tai/vwagent/ yet (exists: error, fine) */
+  LdrRec recs[2], r = rec;
+  int valid[2];
+  for (int i = 0; i < 2; i++) valid[i] = read_rec(i, &recs[i]) == 0;
+  int k = ldr_pick(recs, valid), have = k >= 0;
+  if (have) r = recs[k];
+  int ok[2];
+  for (int i = 0; i < 2; i++) {
+    char sl = i ? 'b' : 'a';
+    ok[i] = have ? r.slot[i].set && slot_matches(sl, &r.slot[i]) : slot_exists(sl);
+  }
+  int write = 0, reason = 0;
+  char slot = ldr_decide(&r, have, ok, &write, &reason);
+  /* scratch write probe: open, write, sync, close, read back, remove */
+  static const char probe[] = "vwaldr dryrun probe\n";
+  const char *pp = VWA_LDR_DIR "/dryrun.tmp";
+  int po = ksceIoOpen(pp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666), pw = -1, ps = -1, pc = -1, pr = -1, pm = -1;
+  if (po >= 0) {
+    pw = ksceIoWrite(po, probe, sizeof(probe) - 1);
+    ps = ksceIoSyncByFd(po, 0);
+    pc = ksceIoClose(po);
+    SceUID fd = ksceIoOpen(pp, SCE_O_RDONLY, 0);
+    if (fd >= 0) {
+      char back[sizeof(probe)];
+      pr = ksceIoRead(fd, back, sizeof(back));
+      ksceIoClose(fd);
+      for (int i = 0; pr == (int)sizeof(probe) - 1 && i < pr; i++) if (back[i] != probe[i]) pr = -2;
+    } else pr = fd;
+    pm = ksceIoRemove(pp);
+  }
+  char t[256];
+  int n = ldr_put_s(t, 0, sizeof(t), "dryrun rec=");
+  n = ldr_put_c(t, n, sizeof(t), have ? (char)('0' + k) : '-');
+  n = put_kv(t, n, sizeof(t), " seq=", have ? r.seq : 0, 0);
+  n = ldr_put_s(t, n, sizeof(t), " slots_ok="); n = ldr_put_c(t, n, sizeof(t), (char)('0' + ok[0]));
+  n = ldr_put_c(t, n, sizeof(t), (char)('0' + ok[1]));
+  n = ldr_put_s(t, n, sizeof(t), " would_boot="); n = ldr_put_c(t, n, sizeof(t), slot ? slot : '-');
+  n = ldr_put_s(t, n, sizeof(t), " reason="); n = ldr_put_s(t, n, sizeof(t), ldr_reason_str(reason));
+  n = put_kv(t, n, sizeof(t), " would_write=", (uint32_t)write, 0);
+  n = put_kv(t, n, sizeof(t), " mkdir=", (uint32_t)md, 1);
+  n = put_kv(t, n, sizeof(t), " probe_open=", (uint32_t)po, 1);
+  n = put_kv(t, n, sizeof(t), " write=", (uint32_t)pw, 1);
+  n = put_kv(t, n, sizeof(t), " sync=", (uint32_t)ps, 1);
+  n = put_kv(t, n, sizeof(t), " close=", (uint32_t)pc, 1);
+  n = put_kv(t, n, sizeof(t), " read=", (uint32_t)pr, 1);
+  n = put_kv(t, n, sizeof(t), " remove=", (uint32_t)pm, 1);
+  n = ldr_put_c(t, n, sizeof(t), '\n');
+  if (n < 0) return;
+  SceUID fd = ksceIoOpen(VWA_LDR_DIR "/dryrun.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+  if (fd >= 0) { ksceIoWrite(fd, t, n); ksceIoSyncByFd(fd, 0); ksceIoClose(fd); }
+}
+
 int vwaLdrInfo(VwaLdrInfo *uout) {
   unsigned int state;
   ENTER_SYSCALL(state);
   ksceKernelLockFastMutex(&mtx);
-  int r = ksceKernelCopyToUser(uout, &info, sizeof(info));
+  /* copy only what the caller has room for: uout->size is the caller's sizeof(VwaLdrInfo) */
+  unsigned int usize = 0;
+  int r = ksceKernelCopyFromUser(&usize, uout, sizeof(usize));
+  if (r >= 0 && usize < sizeof(usize)) r = -1;
+  if (r >= 0) r = ksceKernelCopyToUser(uout, &info, usize < sizeof(info) ? usize : sizeof(info));
   ksceKernelUnlockFastMutex(&mtx);
   EXIT_SYSCALL(state);
   return r < 0 ? r : 0;
@@ -281,7 +379,8 @@ int vwaLdrStage(unsigned int slot, const LdrSums *usums) {
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
   ksceKernelInitializeFastMutex(&mtx, "vwa_ldr", 0, NULL);
-  boot();
+  if (DRYRUN) dry_boot();   /* info stays zero: version 0, no record, every change refused */
+  else boot();
   return SCE_KERNEL_START_SUCCESS;
 }
 

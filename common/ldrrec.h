@@ -156,7 +156,7 @@ static inline int ldr_pick(const LdrRec recs[2], const int valid[2]) {
 
 enum { LDR_BOOT_NONE = 0 };
 enum { LDR_R_NORECORD = 1, LDR_R_ACTIVE, LDR_R_TRYING, LDR_R_ROLLBACK_UNCONFIRMED, LDR_R_ROLLBACK_BADSLOT,
-       LDR_R_ACTIVE_DAMAGED, LDR_R_NOTHING_VALID };
+       LDR_R_ACTIVE_DAMAGED, LDR_R_NOTHING_VALID, LDR_R_TRY_UNRECORDED };
 static inline const char *ldr_reason_str(int r) {
   switch (r) {
     case LDR_R_NORECORD: return "no-record";
@@ -166,6 +166,7 @@ static inline const char *ldr_reason_str(int r) {
     case LDR_R_ROLLBACK_BADSLOT: return "rollback-bad-slot";
     case LDR_R_ACTIVE_DAMAGED: return "active-damaged-using-other";
     case LDR_R_NOTHING_VALID: return "nothing-valid";
+    case LDR_R_TRY_UNRECORDED: return "try-not-recorded-using-active";
   }
   return "?";
 }
@@ -209,9 +210,18 @@ static inline void ldr_fail_pending(LdrRec *r) {
   if (r->pending != '-') { r->failed = r->pending; r->pending = '-'; r->tries = 0; }
 }
 
-/* Commit: the host checked the health of the slot that booted. */
+/* Commit: the host checked the health of the slot that booted. With nothing pending, a booted slot other
+ * than the active one means the active slot's files were damaged (LDR_R_ACTIVE_DAMAGED) and the loader
+ * fell back to the other, good slot: committing adopts it as the active slot. Without this the record
+ * could not be repaired over the API (staging refuses both the active and the running slot). */
 static inline int ldr_commit(LdrRec *r, char booted) {
-  if (r->pending == '-' ) return booted == r->active ? 0 : -1;       /* nothing pending: fine if active */
+  if (r->pending == '-') {
+    if (booted == r->active) return 0;                                /* nothing to do */
+    int b = ldr_slot_index(booted);
+    if (b < 0 || !r->slot[b].set || r->failed == booted) return -1;
+    r->active = booted; r->tries = 0;
+    return 1;
+  }
   if (booted != r->pending) return -1;                                /* commit only what actually runs */
   r->active = r->pending; r->pending = '-'; r->tries = 0; r->failed = '-';
   return 1;

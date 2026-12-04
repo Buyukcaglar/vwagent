@@ -13,17 +13,21 @@ SUFFIX=""; if [ $DIRTY = 1 ]; then SUFFIX=-dirty; fi
 BUILD_ID=${VWA_BUILD_ID:-$COMMIT$SUFFIX}
 BUILD_ID=${BUILD_ID:0:31}
 rm -rf "$B"; mkdir -p "$B/kernel" "$B/loader" "$B/plugin" "$SRC/out"
-build() {   # dir, extra cmake args...
+build() {   # dir, extra cmake args...   (BDIR overrides the build directory under $B)
   local d=$1; shift
-  (cd "$B/$d" && cmake "$SRC/$d" -DVWA_BUILD_ID="$BUILD_ID" "$@" > cmake.log && make > make.log 2>&1) || {
-    grep -E "error|warning|undefined" "$B/$d/make.log" || tail -30 "$B/$d/make.log"; exit 1; }
+  local bd=$B/${BDIR:-$d}
+  mkdir -p "$bd"
+  (cd "$bd" && cmake "$SRC/$d" -DVWA_BUILD_ID="$BUILD_ID" "$@" > cmake.log && make > make.log 2>&1) || {
+    grep -E "error|warning|undefined" "$bd/make.log" || tail -30 "$bd/make.log"; exit 1; }
 }
 build kernel
 build loader
+BDIR=loader-dryrun build loader -DVWA_LDR_DRYRUN=ON   # log-only loader for the hardware pre-test (loader/main.c)
 KSTUB=$(dirname "$(find "$B/kernel" -name 'libvwagent_stub_weak.a' | head -1)")
 LSTUB=$(dirname "$(find "$B/loader" -name 'libvwagent_ldr_stub_weak.a' | head -1)")
 build plugin -DKERNEL_STUBS="$KSTUB" -DLOADER_STUBS="$LSTUB"
 cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$SRC/out/"
+cp "$B/loader-dryrun/vwagent_ldr.skprx" "$SRC/out/vwagent_ldr_dryrun.skprx"
 GCC=$(arm-vita-eabi-gcc --version | head -1)
 python3 - "$SRC/out" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" <<'PY'
 import hashlib, json, os, sys, time, zlib, re
@@ -32,7 +36,7 @@ hdr = open(os.path.join(out, '..', 'common', 'vwagent.h')).read()
 ver = re.search(r'#define VWA_VERSION_STR\s+"([^"]+)"', hdr).group(1)
 api = int(re.search(r'#define VWA_KERNEL_API\s+(\d+)', hdr).group(1))
 files = {}
-for n in ('vwagent.skprx', 'vwagent.suprx', 'vwagent_ldr.skprx'):
+for n in ('vwagent.skprx', 'vwagent.suprx', 'vwagent_ldr.skprx', 'vwagent_ldr_dryrun.skprx'):
     b = open(os.path.join(out, n), 'rb').read()
     files[n] = {'size': len(b), 'sha256': hashlib.sha256(b).hexdigest(), 'crc32': '%08x' % (zlib.crc32(b) & 0xffffffff)}
 sdkv = ''

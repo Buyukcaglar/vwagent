@@ -385,7 +385,9 @@ class Installer:
         if ldr["pending"] != "-":
             raise InstallError(f"slot {ldr['pending']} is pending: run 'commit' or 'rollback' first")
         if ldr["booted"] != ldr["active"]:
-            raise InstallError(f"booted slot {ldr['booted']} is not the active one ({ldr['active']}): reboot first")
+            raise InstallError(f"booted slot {ldr['booted']} is not the active one ({ldr['active']}, reason "
+                               f"{ldr.get('reason')}): if the active slot is damaged, run 'commit' to make the running "
+                               f"slot the active one; otherwise reboot first")
         target = "b" if ldr["active"] == "a" else "a"
         self.backup_pair(slot_path(ldr["active"], "vwagent.skprx"), slot_path(ldr["active"], "vwagent.suprx"),
                          f"slot-{ldr['active']}")
@@ -430,6 +432,14 @@ class Installer:
             raise InstallError("the running agent cannot commit (no 0.4.0 agent with a loader answers)")
         slot = h["loader"]["booted"]
         if h["loader"]["pending"] == "-":
+            if slot and slot != "-" and slot != h["loader"]["active"]:
+                # the loader fell back to the other slot (active damaged): adopt the running slot if it is healthy
+                if not (h.get("health") or {}).get("healthy"):
+                    raise InstallError(f"slot {slot} runs instead of the active {h['loader']['active']} but is not "
+                                       f"healthy yet: {h.get('health')}; try again later")
+                self.log(f"slot {slot} runs because the active slot {h['loader']['active']} is damaged: making it the active slot")
+                self.log(self.a.raw("update commit"))
+                return
             self.log(f"nothing pending (active {h['loader']['active']})")
             return
         self.confirm(slot)

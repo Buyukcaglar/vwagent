@@ -10,7 +10,7 @@ from typing import List, Optional
 
 MAX_TRIES = 1
 REASONS = {1: "no-record", 2: "active", 3: "trying-pending", 4: "rollback-unconfirmed", 5: "rollback-bad-slot",
-           6: "active-damaged-using-other", 7: "nothing-valid"}
+           6: "active-damaged-using-other", 7: "nothing-valid", 8: "try-not-recorded-using-active"}
 
 
 @dataclass
@@ -134,7 +134,14 @@ def decide(r: Optional[Rec], ok: List[bool]):
 
 def commit(r: Rec, booted: str) -> int:
     if r.pending == "-":
-        return 0 if booted == r.active else -1
+        if booted == r.active:
+            return 0
+        # the active slot was damaged and the loader booted the other one: commit adopts it (ldrrec.h)
+        b = idx(booted)
+        if b < 0 or not r.slot[b].set or r.failed == booted:
+            return -1
+        r.active, r.tries = booted, 0
+        return 1
     if booted != r.pending:
         return -1
     r.active, r.pending, r.tries, r.failed = r.pending, "-", 0, "-"

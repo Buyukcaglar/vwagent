@@ -78,6 +78,18 @@ int main(int argc, char **argv) {
   CHECK_EQ(ldr_stage(&d, 'a', 'b', &s), 1); CHECK_EQ(d.pending, 'a'); CHECK_EQ(d.slot[0].ucrc, 4);
   CHECK_EQ(ldr_rollback(&d), 1); CHECK_EQ(d.failed, 'a'); CHECK_EQ(d.pending, '-');
   CHECK_EQ(ldr_stage(&d, 'c', 'b', &s), -1);
+  /* active slot damaged, the loader booted the other one: the host can repair over the API. Before, commit
+   * and stage were both refused (the active and the running slot are never staged over). */
+  d = mk(3, 'a', '-', 0, '-');
+  CHECK_EQ(ldr_decide(&d, 1, oka, &w, &why), 'b'); CHECK_EQ(why, LDR_R_ACTIVE_DAMAGED);
+  CHECK_EQ(ldr_stage(&d, 'a', 'b', &s), -1); CHECK_EQ(ldr_stage(&d, 'b', 'b', &s), -1);
+  CHECK_EQ(ldr_commit(&d, 'b'), 1); CHECK_EQ(d.active, 'b'); CHECK_EQ(d.pending, '-');
+  CHECK_EQ(ldr_commit(&d, 'b'), 0);
+  CHECK_EQ(ldr_stage(&d, 'a', 'b', &s), 1); CHECK_EQ(d.pending, 'a');           /* now slot a can be rewritten */
+  d = mk(3, 'a', '-', 0, 'b'); CHECK_EQ(ldr_commit(&d, 'b'), -1);               /* never adopt a failed slot */
+  d = mk(3, 'a', '-', 0, '-'); d.slot[1].set = 0; CHECK_EQ(ldr_commit(&d, 'b'), -1);   /* nor an unrecorded one */
+  d = mk(3, 'a', '-', 0, '-'); CHECK_EQ(ldr_commit(&d, 0), -1);                 /* nothing booted */
+  CHECK_STR(ldr_reason_str(LDR_R_TRY_UNRECORDED), "try-not-recorded-using-active");
   CHECK_EQ(ldr_crc32_update(0, "123456789", 9), 0xCBF43926u);
 
   /* vectors for the Python port (host/vwaldr.py): formatted records and decisions */

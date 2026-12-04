@@ -9,7 +9,8 @@ COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo none)
 DIRTY=0
 # dirty = tracked content differs from the commit (line-ending-only differences of a Windows checkout do not count)
 git -C "$SRC" diff HEAD --ignore-cr-at-eol --quiet 2>/dev/null || DIRTY=1
-BUILD_ID=${VWA_BUILD_ID:-$COMMIT$([ $DIRTY = 1 ] && echo -dirty)}
+SUFFIX=""; if [ $DIRTY = 1 ]; then SUFFIX=-dirty; fi
+BUILD_ID=${VWA_BUILD_ID:-$COMMIT$SUFFIX}
 BUILD_ID=${BUILD_ID:0:31}
 rm -rf "$B"; mkdir -p "$B/kernel" "$B/loader" "$B/plugin" "$SRC/out"
 build() {   # dir, extra cmake args...

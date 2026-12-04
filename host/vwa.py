@@ -1,54 +1,218 @@
 #!/usr/bin/env python3
 """vwagent host client: drive a PS Vita running vwagent (library + CLI). Python 3.8+, stdlib only.
 
-  python vwa.py [--host <vita-ip>] <command> [args]
+  python vwa.py [--host <vita-ip>] [--key ID:HEX | --key-file F] <command> [args]
 
-  ping | state | screenshot [out.png] | launch TITLEID [keep] | close [TITLEID]
+  ping | hello | state | stats | caps | screenshot [out.png] | capture X Y W H [step] [out.png]
+  launch TITLEID [keep] | close [TITLEID] | running
   press BUTTONS [ms] | hold BUTTONS ms | release | keepawake [1 | 0 force]
   screen on|off | screen-hold SECONDS   (screen-on lease; leases from all clients only extend)
-  touch X Y [ms] | swipe X0 Y0 X1 Y1 [ms] [hold] | unlock     (screen pixels 960x544)
-  reboot [--no-wait] | wait-up [seconds] | disable | enable | log-tail [n]
-  ls PATH | get REMOTE [LOCAL] | put LOCAL REMOTE | rm PATH | mkdir PATH
+  touch X Y [ms] | swipe X0 Y0 X1 Y1 [ms] [hold] | locked | unlock     (screen pixels 960x544)
+  reboot [--no-wait] | wait-up [seconds] | disable | enable | log-tail [n] | measure on|off|status
+  own [status|acquire HOLDER [TTL]|release TOKEN|break] | req ID
+  pair ID SCOPES [LABEL] [--save FILE] | keys | revoke ID | authmode [legacy|observe|enforce]
+  ls PATH | get REMOTE [LOCAL] | put LOCAL REMOTE | rm PATH | mkdir PATH | hash REMOTE
+  job run SPEC.json [--journal J.json] [--retry-unknown] | job status J.json
   raw "COMMAND LINE"
 
 Buttons: cross circle square triangle up down left right l r start select ps (join with '+').
 Remote paths use the VitaShell FTP style: /ux0:/data/file.
+
+Outcomes (README "Requests, outcomes and retries"): read-only commands are retried once on a new
+connection. A mutation is never re-sent: with agent 0.4.0 it carries a request id, and a lost reply is
+resolved with "req <id>" (confirmed success, confirmed failure); if that is not possible the call raises
+OutcomeUnknown. Agent 0.3.0 has no ids: a lost reply there always raises OutcomeUnknown.
 """
-import struct
-import contextlib, ftplib, io, json, os, socket, struct, sys, threading, time, zlib
+import contextlib, ftplib, hashlib, hmac, io, json, os, secrets, select, socket, struct, sys, threading, time, zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 
 def _default_host():
     """The Vita's address: $VWA_HOST, else the first line of host/.vwa_host (not in git)."""
     if os.environ.get("VWA_HOST"):
         return os.environ["VWA_HOST"]
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".vwa_host")) as f:
+        with open(os.path.join(HERE, ".vwa_host")) as f:
             return f.readline().strip()
     except OSError:
         return "192.168.1.100"   # placeholder: set VWA_HOST or create host/.vwa_host
 
 
+def load_key(spec=None):
+    """A pairing key as (id, secret bytes): from spec "ID:HEX", $VWA_KEY, or the file $VWA_KEY_FILE /
+    host/.vwa_key (one line "ID:HEX"; not in git). None if there is none."""
+    spec = spec or os.environ.get("VWA_KEY")
+    if not spec:
+        path = os.environ.get("VWA_KEY_FILE") or os.path.join(HERE, ".vwa_key")
+        try:
+            with open(path) as f:
+                spec = f.readline().strip()
+        except OSError:
+            return None
+    kid, _, hx = spec.partition(":")
+    sec = bytes.fromhex(hx)
+    if not kid or len(sec) != 32:
+        raise ValueError("a key is ID:<64 hex digits>")
+    return kid, sec
+
+
 DEFAULT_HOST = _default_host()
 CMD_PORT, FTP_PORT = 1339, 1338
 BOOT_QUIET_S = 75   # seconds to leave the console alone after a reboot
+IDLE_RECONNECT_S = 600   # the agent drops idle command sessions after 900 s: reconnect before a mutation
 
 
 class AgentError(Exception):
+    """The agent answered ERR (the message is the reply line), or something it sent was invalid."""
+
+    @property
+    def code(self):
+        p = str(self).split()
+        return p[1] if len(p) > 1 and p[0] == "ERR" and p[1].startswith("E_") else None
+
+
+class OutcomeUnknown(AgentError):
+    """A mutation was sent but whether it ran is not known (reply lost and not recoverable). It was NOT re-sent.
+    .line is the command, .req_id its request id (None for agent 0.3.0), .state the last "req" state."""
+
+    def __init__(self, msg, line=None, req_id=None, state=None):
+        super().__init__(msg)
+        self.line, self.req_id, self.state = line, req_id, state
+
+
+class CompletionTimeout(AgentError, TimeoutError):
+    """The command was accepted but its effect (app running, app gone, new boot...) was not seen in time."""
+
+
+class StorageFull(AgentError):
+    """FTP 452: the memory card is full."""
+
+
+class CaptureError(AgentError):
     pass
 
 
+READ_ONLY = {"hello", "ping", "help", "state", "stats", "caps", "diag", "touchdiag", "req", "keys", "screenshot",
+             "capture", "quit"}
+
+
+def is_read_only(line):
+    """True for commands that change nothing on the console (safe to repeat after a lost reply)."""
+    w = line.split()
+    if not w:
+        return True
+    c, a = w[0], w[1:]
+    if c in READ_ONLY:
+        return True
+    if c in ("keepawake", "authmode") and not a:
+        return True
+    if c in ("own", "update", "measure") and (not a or a[0] == "status"):
+        return True
+    if c == "screen" and a[:1] == ["hold"]:
+        return True        # leases only extend: repeating one is harmless
+    if c == "touchrec" and a == ["get"]:
+        return True
+    return False
+
+
+def mac(secret, tag, ctx, snonce, cnonce, kid):
+    return hmac.new(secret, f"{tag}|{ctx}|{snonce}|{cnonce}|{kid}".encode(), hashlib.sha256).hexdigest()
+
+
 class Agent:
-    def __init__(self, host=DEFAULT_HOST, timeout=15):
+    def __init__(self, host=DEFAULT_HOST, timeout=15, key=None, legacy_ok=True):
         self.host, self.timeout = host, timeout
-        self.sock = None
-        self.rfile = None
+        self.cmd_port, self.ftp_port, self.ftp_timeout = CMD_PORT, FTP_PORT, 60
+        self.ftp_attempts, self.transfer_attempts = 6, 5   # FTP connect retries; transfer retries (resume)
+        self.key = load_key() if key is None else (key or None)    # key=False: never authenticate
+        self.sock = self.rfile = None
+        self.info = None            # hello reply (agent >= 0.4.0), None for 0.3.0
+        self.proto = None           # 2 = 0.4.0 protocol, 1 = 0.3.0, None = not probed yet
+        self.boot_id = None
+        self.boot_changes = 0
+        self.nonce = secrets.token_hex(6)
+        self.seq = 0
+        self.own_token = None
+        self.scopes = None
+        self._last_io = 0.0
+        self.io = {"cmd_out": 0, "cmd_in": 0, "ftp_out": 0, "ftp_in": 0}   # bytes moved (host-side record)
+        self.legacy_ok = legacy_ok
+        self._lock = threading.RLock()
 
     # ---------- command channel ----------
     def connect(self):
-        self.close_conn()
-        self.sock = socket.create_connection((self.host, CMD_PORT), timeout=self.timeout)
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.rfile = self.sock.makefile("rb")
+        with self._lock:
+            self.close_conn()
+            self.sock = socket.create_connection((self.host, self.cmd_port), timeout=self.timeout)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.rfile = self.sock.makefile("rb")
+            self._last_io = time.monotonic()
+            self._handshake()
+
+    def _send_line(self, line, timeout=None):
+        self.sock.settimeout(timeout or self.timeout)
+        b = line.encode() + b"\n"
+        self.sock.sendall(b)
+        self.io["cmd_out"] += len(b)
+        self._last_io = time.monotonic()
+
+    def _read_line(self):
+        r = self.rfile.readline(65536)
+        if not r:
+            raise ConnectionError("connection closed by the agent")
+        if not r.endswith(b"\n"):
+            raise ConnectionError("truncated reply")
+        self.io["cmd_in"] += len(r)
+        self._last_io = time.monotonic()
+        return r.decode(errors="replace").rstrip("\r\n")
+
+    def _plain(self, line, timeout=None):
+        """One request/reply on the current connection, no id, no retry (handshake use)."""
+        self._send_line(line, timeout)
+        return self._read_line()
+
+    def _handshake(self):
+        rep = self._plain("hello")
+        if rep.startswith("OK "):
+            self.info = json.loads(rep[3:])
+            self.proto = int(self.info.get("proto", 2))
+            bid = self.info.get("boot_id")
+            if bid != self.boot_id:
+                if self.boot_id:
+                    self.boot_changes += 1
+                self._new_nonce()       # the agent keeps request ids per run: start afresh with a new one
+            self.boot_id = bid
+            self.scopes = self.info.get("auth", {}).get("session")
+            if self.key:
+                self._auth(self.info["nonce"])
+            if self.own_token:
+                self._plain(f"own use {self.own_token}")
+        else:
+            if not self.legacy_ok:
+                raise AgentError(f"agent does not speak protocol 2: {rep}")
+            self.proto, self.info = 1, None
+
+    def _new_nonce(self):
+        self.nonce, self.seq = secrets.token_hex(6), 0
+
+    def _auth(self, snonce):
+        kid, sec = self.key
+        cn = secrets.token_hex(16)
+        rep = self._plain(f"auth {kid} {cn} {mac(sec, 'vwa1', 'cmd', snonce, cn, kid)}")
+        if not rep.startswith("OK "):
+            raise AgentError(rep)
+        j = json.loads(rep[3:])
+        if not hmac.compare_digest(j.get("proof", ""), mac(sec, "vwa1-proof", "cmd", snonce, cn, kid)):
+            raise AgentError("the agent did not prove it knows the key (wrong console?)")
+        self.scopes = j.get("scopes")
+
+    def clone(self):
+        """A new Agent for the same console (own connection), e.g. for a background thread."""
+        b = Agent(self.host, self.timeout, key=self.key or False, legacy_ok=self.legacy_ok)
+        b.cmd_port, b.ftp_port, b.ftp_timeout = self.cmd_port, self.ftp_port, self.ftp_timeout
+        b.ftp_attempts, b.transfer_attempts = self.ftp_attempts, self.transfer_attempts
+        return b
 
     def close_conn(self):
         for x in (self.rfile, self.sock):
@@ -58,26 +222,146 @@ class Agent:
                 pass
         self.sock = self.rfile = None
 
-    def raw(self, line, timeout=None):
-        """Send one command; return the reply text after OK. Raises AgentError on ERR."""
-        for attempt in (0, 1):
+    def _stale(self):
+        """True if the connection should not carry a mutation: idle long enough for the agent to drop it, or
+        already closed (or out of step) on the agent's side."""
+        if not self.sock:
+            return True
+        if time.monotonic() - self._last_io > IDLE_RECONNECT_S:
+            return True
+        try:
+            r, _, _ = select.select([self.sock], [], [], 0)
+        except (OSError, ValueError):
+            return True
+        return bool(r)      # readable while idle: EOF, or bytes nobody asked for
+
+    def probe(self):
+        """Connect if needed; returns the protocol version (2 for 0.4.0+, 1 for 0.3.0)."""
+        with self._lock:
+            if not self.sock:
+                self.connect()
+            return self.proto
+
+    def call(self, line, timeout=None):
+        """Send one command. Returns (ok, text): text is the reply after "OK " / the whole "ERR ..." line.
+        Read-only commands are retried once on a new connection. Mutations are never re-sent (see module doc)."""
+        with self._lock:
+            if is_read_only(line):
+                for attempt in (0, 1):
+                    try:
+                        if not self.sock:
+                            self.connect()
+                        self._send_line(line, timeout)
+                        rep = self._read_line()
+                        break
+                    except (OSError, ConnectionError):
+                        self.close_conn()
+                        if attempt:
+                            raise
+                return self._split(rep)
+            return self._mutate(line, timeout)
+
+    @staticmethod
+    def _split(rep):
+        if rep == "OK" or rep.startswith("OK "):
+            return True, rep[3:]
+        return False, rep
+
+    def _mutate(self, line, timeout, resolve=True):
+        if self._stale():
+            self.connect()          # before anything is sent: a failure here is a plain error, nothing ran
+        rid = None
+        wire = line
+        if self.proto and self.proto >= 2:
+            self.seq += 1
+            rid = f"{self.nonce}.{self.seq}"
+            wire = f"@{rid} {line}"
+        try:
+            self._send_line(wire, timeout)
+            rep = self._read_line()
+            if rid and rep.startswith("ERR E_UNKNOWN_CLIENT"):
+                # refused without running: the agent no longer knows this nonce. A new request under a new nonce
+                # is not a re-send of anything that ran.
+                self._new_nonce()
+                self.seq += 1
+                rid = f"{self.nonce}.{self.seq}"
+                self._send_line(f"@{rid} {line}", timeout)
+                rep = self._read_line()
+        except (OSError, ConnectionError) as e:
+            self.close_conn()
+            if not rid or not resolve:
+                raise OutcomeUnknown(f"reply to '{line}' lost ({e}); " + ("agent 0.3.0 has no request ids: " if not rid else "") + "it may or "
+                                     f"may not have run; not re-sent", line, rid) from e
+            return self._resolve(rid, line, e, timeout)
+        return self._split(rep)
+
+    def _resolve(self, rid, line, err, timeout):
+        """The reply to request rid was lost: ask the agent what happened (read-only), never re-send."""
+        boot = self.boot_id
+        deadline = time.monotonic() + max(30.0, (timeout or self.timeout) * 2)
+        state = None
+        while time.monotonic() < deadline:
             try:
-                if not self.sock:
-                    self.connect()
-                self.sock.settimeout(timeout or self.timeout)
-                self.sock.sendall(line.encode() + b"\n")
-                reply = self.rfile.readline()
-                if not reply:
-                    raise ConnectionError("closed")
-                break
+                self.connect()
+                if self.boot_id != boot:
+                    raise OutcomeUnknown(f"agent restarted while '{line}' was outstanding (boot {boot} -> "
+                                         f"{self.boot_id}): outcome unknown, not re-sent", line, rid, "restarted")
+                ok, txt = self.call(f"req {rid}")
+                if not ok:
+                    raise AgentError(txt)
+                st = json.loads(txt)
+                state = st.get("state")
+                if state == "done":
+                    return self._split(st.get("reply", ""))
+                if state == "running":
+                    time.sleep(0.5)
+                    continue
+                if state == "never-seen":
+                    # the line can still be in flight: look again shortly, then report it
+                    time.sleep(1.0)
+                    ok, txt = self.call(f"req {rid}")
+                    st = json.loads(txt) if ok else {}
+                    if st.get("state") == "done":
+                        return self._split(st.get("reply", ""))
+                    if st.get("state") == "running":
+                        continue
+                raise OutcomeUnknown(f"reply to '{line}' lost ({err}); agent says request {rid} is "
+                                     f"'{st.get('state', state)}': not re-sent (Agent.retry() re-sends it with the "
+                                     f"same id, which the agent runs at most once while it remembers the id)",
+                                     line, rid, st.get("state", state))
             except (OSError, ConnectionError):
                 self.close_conn()
-                if attempt:
-                    raise
-        reply = reply.decode(errors="replace").rstrip("\r\n")
-        if reply.startswith("OK"):
-            return reply[3:]
-        raise AgentError(reply)
+                time.sleep(1.0)
+        raise OutcomeUnknown(f"reply to '{line}' lost ({err}) and the agent could not be asked within the "
+                             f"deadline: outcome unknown, not re-sent", line, rid, state)
+
+    def retry(self, exc, timeout=None):
+        """Explicitly re-send the request of an OutcomeUnknown with its original id: the agent runs it only if it
+        never ran (a duplicate gets the stored reply). Refused when the agent restarted or forgot the id."""
+        if not exc.req_id or exc.state in ("restarted", "evicted", "unknown-client"):
+            raise AgentError(f"cannot retry safely (state {exc.state})")
+        with self._lock:
+            if self._stale():
+                self.connect()
+            try:
+                self._send_line(f"@{exc.req_id} {exc.line}", timeout)
+                return self._split(self._read_line())
+            except (OSError, ConnectionError) as e:
+                self.close_conn()
+                return self._resolve(exc.req_id, exc.line, e, timeout)
+
+    def raw(self, line, timeout=None):
+        """Send one command; return the reply text after OK. Raises AgentError on ERR, OutcomeUnknown if a
+        mutation's reply was lost."""
+        ok, txt = self.call(line, timeout)
+        if ok:
+            return txt
+        raise AgentError(txt)
+
+    # ---------- info ----------
+    def hello(self):
+        self.probe()
+        return self.info
 
     def ping(self):
         return self.raw("ping")
@@ -85,8 +369,82 @@ class Agent:
     def state(self):
         return json.loads(self.raw("state"))
 
-    def launch(self, titleid, keep_others=False):
-        return self.raw(f"launch {titleid}" + (" keep" if keep_others else ""))
+    def stats(self):
+        return json.loads(self.raw("stats"))
+
+    def caps(self):
+        return self.hello()["caps"] if self.probe() >= 2 else {}
+
+    def req(self, rid):
+        return json.loads(self.raw(f"req {rid}"))
+
+    # ---------- run/control ownership ----------
+    def own_status(self):
+        return json.loads(self.raw("own status"))
+
+    def own_acquire(self, holder=None, ttl=60):
+        holder = holder or f"{socket.gethostname()[:20]}-{os.getpid()}"
+        j = json.loads(self.raw(f"own acquire {holder} {int(ttl)}"))
+        self.own_token = j["token"]
+        return j
+
+    def own_release(self):
+        if self.own_token:
+            tok, self.own_token = self.own_token, None
+            return self.raw(f"own release {tok}")
+
+    @contextlib.contextmanager
+    def control(self, holder=None, ttl=60, renew=None):
+        """Exclusive control of the console while the block runs: other clients' input/launch/close/reboot/
+        update commands are refused (E_OWNED); read-only commands stay open. A thread renews it on its own
+        connection; if this process dies it lapses after `ttl` s."""
+        if self.probe() < 2:
+            raise AgentError("ownership needs agent 0.4.0")
+        self.own_acquire(holder, ttl)
+        tok, stop = self.own_token, threading.Event()
+        lost = []
+
+        def renewer():
+            b = self.clone()
+            while not stop.wait(renew or max(2, ttl / 3)):
+                try:
+                    b.raw(f"own renew {tok} {int(ttl)}")
+                except AgentError as e:
+                    lost.append(str(e))
+                    break
+                except OSError:
+                    pass
+                finally:
+                    b.close_conn()
+
+        t = threading.Thread(target=renewer, name="vwa-own", daemon=True)
+        t.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            t.join(timeout=self.timeout + 1)
+            try:
+                self.own_release()
+            except (AgentError, OSError):
+                pass
+        if lost:
+            raise AgentError(f"ownership was lost during the block: {lost[0]}")
+
+    # ---------- apps ----------
+    def running(self):
+        return [a["titleid"] for a in self.state()["apps"]]
+
+    def launch(self, titleid, keep_others=False, wait=20):
+        """Launch; with wait > 0, returns once titleid is in the running list (CompletionTimeout otherwise)."""
+        r = self.raw(f"launch {titleid}" + (" keep" if keep_others else ""))
+        if wait:
+            deadline = time.monotonic() + wait
+            while titleid not in self.running():
+                if time.monotonic() > deadline:
+                    raise CompletionTimeout(f"{titleid} was launched ({r}) but is not running after {wait} s")
+                time.sleep(0.3)
+        return r
 
     def close(self, titleid="", wait=10):
         """Close one app (or all); waits until it is gone from the running list and the screen."""
@@ -95,19 +453,43 @@ class Agent:
             return "nothing to close"
         before = [] if not wait else ([titleid] if titleid else running)
         r = self.raw(f"close {titleid}".strip())
-        t0 = time.time()
-        while before and time.time() - t0 < wait:
+        deadline = time.monotonic() + (wait or 0)
+        while before:
             s = self.state()
             if not any(t in [x["titleid"] for x in s["apps"]] or s.get("foreground") == t for t in before):
                 break
+            if time.monotonic() > deadline:
+                raise CompletionTimeout(f"close {titleid or '(all)'}: still running after {wait} s")
             time.sleep(0.3)
         return r
 
+    def wait_foreground(self, titleid, timeout=30, present=True):
+        """Wait until titleid is (present=True) or is not (False) the app on screen."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            fg = self.state().get("foreground")
+            if (fg == titleid) == present:
+                return time.monotonic() - t0
+            time.sleep(0.5)
+        raise CompletionTimeout(f"foreground did not {'become' if present else 'leave'} {titleid}")
+
+    def wait_app_exit(self, titleid, timeout=600, poll=1.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if titleid not in self.running():
+                return time.monotonic() - t0
+            time.sleep(poll)
+        raise CompletionTimeout(f"{titleid} still running after {timeout} s")
+
+    # ---------- input ----------
     def press(self, buttons, ms=120):
         return self.raw(f"press {buttons} {ms}", timeout=ms / 1000 + 10)
 
     def hold(self, buttons, ms):
         return self.raw(f"hold {buttons} {ms}")
+
+    def release(self):
+        return self.raw("release")
 
     def touch(self, x, y, ms=100, back=False):
         """Tap at screen pixel (x, y) (0..959, 0..543)."""
@@ -118,39 +500,7 @@ class Agent:
         return self.raw(f"swipe {x0} {y0} {x1} {y1} {ms} {hold} {pre}" + (" back" if back else ""),
                         timeout=(pre + ms + hold) / 1000 + 10)
 
-    def lock_screen_showing(self):
-        """True if the lock screen is on screen: its peel corner matches lockscreen_sig.json."""
-        if self.state().get("foreground") != "main":
-            return False
-        info, data = self.screenshot()
-        if info["w"] != 960:
-            return False
-        pts = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lockscreen_sig.json")))["points"]
-        diff = 0
-        for x, y, r, g, b in pts:
-            o = (y * 960 + x) * 4
-            diff += max(abs(data[o] - r), abs(data[o + 1] - g), abs(data[o + 2] - b))
-        return diff / len(pts) < 20
-
-    def unlock(self):
-        """Peel the lock screen, but only if it is showing (a blind swipe on the home screen can
-        open an app). Returns True if it unlocked, False if it was not locked.
-        The display is woken first: the lock screen turns it off within seconds, the framebuffer then
-        keeps its last picture (so the check below still sees the lock screen) and touches only wake it."""
-        self.raw("screen on")
-        time.sleep(1.5)
-        if not self.lock_screen_showing():
-            return False
-        self.swipe(915, 130, 700, 475, 300, 50)   # path of a recorded real peel
-        for _ in range(10):
-            time.sleep(0.5)
-            if not self.lock_screen_showing():
-                return True
-        raise AgentError("lock screen still showing after the swipe")
-
-    def release(self):
-        return self.raw("release")
-
+    # ---------- screen ----------
     def keepawake(self, mode=None):
         """Read (or set) the base power mode: 1 = no auto-suspend (default, every boot), 0 = normal power
         management (needs mode "0 force"; the console then suspends and leaves the network).
@@ -175,7 +525,7 @@ class Agent:
         stop = threading.Event()
 
         def renewer():
-            b = Agent(self.host, self.timeout)
+            b = self.clone()
             while not stop.wait(renew):
                 try:
                     b.screen_hold(seconds)
@@ -194,35 +544,82 @@ class Agent:
     def log(self, text):
         return self.raw(f"log {text}")
 
+    def measure(self, on=None):
+        """Measurement mode (agent log lines kept in RAM, not written to the card): on=True/False, or None to read."""
+        if on is None:
+            return json.loads(self.raw("measure status"))
+        return self.raw("measure " + ("on" if on else "off"))
+
+    # ---------- binary replies ----------
+    def _binary(self, line, timeout=60):
+        """Read-only binary command: (header dict, payload). Retried once on a new connection if the transfer
+        breaks; a short payload is an error, never returned."""
+        for attempt in (0, 1):
+            with self._lock:
+                try:
+                    if not self.sock:
+                        self.connect()
+                    self._send_line(line, timeout)
+                    head = self._read_line()
+                    if not head.startswith("OK "):
+                        raise AgentError(head)
+                    n, info = head[3:].split(" ", 1)
+                    n = int(n)
+                    if n < 0 or n > 64 << 20:
+                        raise AgentError(f"bad payload length {n}")
+                    data = self.rfile.read(n)
+                    self.io["cmd_in"] += len(data)
+                    if len(data) != n:
+                        raise ConnectionError(f"short payload {len(data)}/{n} (the agent aborts a capture whose "
+                                              f"framebuffer changed owner or size)")
+                    return json.loads(info), data
+                except (OSError, ConnectionError, ValueError) as e:
+                    self.close_conn()
+                    if attempt:
+                        raise CaptureError(f"{line}: {e}") from e
+
     def screenshot(self):
-        """Return (info dict, RGBA bytes)."""
-        if not self.sock:
-            self.connect()
-        self.sock.settimeout(60)
-        self.sock.sendall(b"screenshot\n")
-        head = self.rfile.readline().decode().rstrip("\r\n")
-        if not head.startswith("OK "):
-            raise AgentError(head)
-        n, info = head[3:].split(" ", 1)
-        data = self.rfile.read(int(n))
-        if len(data) != int(n):
-            self.close_conn()
-            raise AgentError(f"short screenshot {len(data)}/{n}")
-        return json.loads(info), data
+        """Return (info dict, RGBA bytes) of the whole screen."""
+        info, data = self._binary("screenshot")
+        if len(data) != info["w"] * info["h"] * 4:
+            raise CaptureError(f"screenshot payload {len(data)} != {info['w']}x{info['h']}x4")
+        return info, data
+
+    def capture(self, x=None, y=None, w=None, h=None, step=1):
+        """Region capture (agent 0.4.0): returns (header, RGBA bytes of ow x oh pixels, end trailer). The header
+        is checked against the payload length; the trailer says whether all strips came from one owner and
+        geometry (otherwise CaptureError) and whether buffer flips happened in between ("mixed")."""
+        if self.probe() < 2:
+            raise CaptureError("capture needs agent 0.4.0")
+        line = "capture" + (f" {x} {y} {w} {h}" if x is not None else "") + (f" step {step}" if step != 1 else "")
+        with self._lock:
+            return self._capture(line)
+
+    def _capture(self, line):
+        for attempt in (0, 1):
+            info, data = self._binary(line)
+            try:
+                end = self._read_line()
+            except (OSError, ConnectionError) as e:
+                self.close_conn()
+                if attempt:
+                    raise CaptureError(f"capture trailer lost: {e}") from e
+                continue
+            if not end.startswith("END "):
+                self.close_conn()
+                raise CaptureError(f"capture: bad trailer {end!r}")
+            if end.startswith("END ERR"):
+                raise CaptureError(end[4:])
+            if len(data) != info["ow"] * info["oh"] * 4:
+                raise CaptureError(f"capture payload {len(data)} != {info['ow']}x{info['oh']}x4")
+            return info, data, json.loads(end[4:])
 
     def touchrec(self, action):
         """'start' / 'stop' -> entry count; 'get' -> list of decoded entries (see VWA_TOUCHREC_ENTRY)."""
         if action != "get":
             return int(self.raw(f"touchrec {action}"))
-        if not self.sock:
-            self.connect()
-        self.sock.sendall(b"touchrec get\n")
-        head = self.rfile.readline().decode().rstrip("\r\n")
-        if not head.startswith("OK "):
-            raise AgentError(head)
-        n, info = head[3:].split(" ", 1)
-        data = self.rfile.read(int(n))
-        size = json.loads(info)["entry"]
+        info, data = self._binary("touchrec get")
+        size = info["entry"]
         out = []
         for k in range(len(data) // size):
             e = data[k * size:(k + 1) * size]
@@ -249,60 +646,147 @@ class Agent:
         write_png(path, w, h, data)
         return info
 
-    def reboot(self, wait=True, timeout=180):
+    # ---------- lock screen ----------
+    _sig = None
+
+    @classmethod
+    def lock_signature(cls):
+        if cls._sig is None:
+            with open(os.path.join(HERE, "lockscreen_sig.json")) as f:
+                pts = json.load(f)["points"]
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            cls._sig = (pts, (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1))
+        return cls._sig
+
+    def lock_screen_showing(self, stats=None):
+        """True if the lock screen is on screen: its peel corner matches lockscreen_sig.json. With agent 0.4.0
+        only the signature's bounding box is captured (validated header, owner and payload length); 0.3.0 needs
+        a full screenshot. `stats` (a dict) receives the bytes moved and the method used."""
+        pts, (bx, by, bw, bh) = self.lock_signature()
+        before = self.io["cmd_in"] + self.io["cmd_out"]
+        if self.probe() >= 2 and self.caps().get("capture", {}).get("roi"):
+            info, data, end = self.capture(bx, by, bw, bh)
+            ok_owner = info.get("foreground") == "main" and info["w"] == 960 and info["format"] == 0
+            px = lambda x, y: ((y - by) * bw + (x - bx)) * 4
+            method = "roi"
+        else:
+            if self.state().get("foreground") != "main":
+                if stats is not None:
+                    stats.update(method="state", bytes=self.io["cmd_in"] + self.io["cmd_out"] - before)
+                return False
+            info, data = self.screenshot()
+            ok_owner = info["w"] == 960
+            px = lambda x, y: (y * 960 + x) * 4
+            method = "full"
+        result = False
+        if ok_owner:
+            diff = 0
+            for x, y, r, g, b in pts:
+                o = px(x, y)
+                diff += max(abs(data[o] - r), abs(data[o + 1] - g), abs(data[o + 2] - b))
+            result = diff / len(pts) < 20
+        if stats is not None:
+            stats.update(method=method, bytes=self.io["cmd_in"] + self.io["cmd_out"] - before)
+        return result
+
+    def unlock(self):
+        """Peel the lock screen, but only if it is showing (a blind swipe on the home screen can
+        open an app). Returns True if it unlocked, False if it was not locked.
+        The display is woken first: the lock screen turns it off within seconds, the framebuffer then
+        keeps its last picture (so the check below still sees the lock screen) and touches only wake it."""
+        self.raw("screen on")
+        time.sleep(1.5)
+        if not self.lock_screen_showing():
+            return False
+        self.swipe(915, 130, 700, 475, 300, 50)   # path of a recorded real peel
+        for _ in range(10):
+            time.sleep(0.5)
+            if not self.lock_screen_showing():
+                return True
+        raise AgentError("lock screen still showing after the swipe")
+
+    # ---------- boot ----------
+    def _boot_mark(self):
         try:
-            self.raw("reboot")
-        except (OSError, ConnectionError):
+            self.close_conn()
+            self.probe()
+            if self.proto >= 2:
+                return ("id", self.boot_id)
+            return ("uptime", self.state()["uptime_ms"], time.monotonic())
+        except (OSError, AgentError):
+            return None
+
+    def _rebooted_since(self, mark):
+        if not mark:
+            return True     # nothing to compare with
+        self.close_conn()
+        self.probe()
+        if mark[0] == "id":
+            return self.proto < 2 or self.boot_id != mark[1]
+        up = self.state()["uptime_ms"]
+        return up < mark[1] or up / 1000 < time.monotonic() - mark[2]
+
+    def reboot(self, wait=True, timeout=180):
+        """Reboot; with wait, returns once the agent answers from a NEW boot (boot id or uptime), else raises
+        CompletionTimeout. A lost reply to "reboot" is expected (the console goes down) and resolved by that check."""
+        mark = self._boot_mark()
+        try:
+            with self._lock:
+                ok, txt = self._mutate("reboot", None, resolve=False)   # never poll a console that is going down
+            if not ok:
+                raise AgentError(txt)
+        except (OutcomeUnknown, OSError, ConnectionError):
             pass
         self.close_conn()
         if wait:
             # Do not talk to the console during its first minute: both crashes seen so far (agent
             # 0.2.1) happened when commands arrived 20-30 s after boot, while SceShell starts up.
             time.sleep(BOOT_QUIET_S)
-            return self.wait_up(timeout)
+            t = self.wait_up(timeout)
+            if not self._rebooted_since(mark):
+                raise CompletionTimeout("the agent answers but from the same boot: the reboot did not happen")
+            return t
 
     def wait_up(self, timeout=180):
         """Wait until the agent answers ping; returns seconds waited."""
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             try:
                 self.close_conn()
                 self.ping()
-                return time.time() - t0
+                return time.monotonic() - t0
             except (OSError, ConnectionError, AgentError):
                 time.sleep(3)
-        raise TimeoutError(f"vwagent did not come back within {timeout} s")
-
-    def wait_foreground(self, titleid, timeout=30, present=True):
-        """Wait until titleid is (present=True) or is not (False) the app on screen."""
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            fg = self.state().get("foreground")
-            if (fg == titleid) == present:
-                return time.time() - t0
-            time.sleep(0.5)
-        raise TimeoutError(f"foreground did not {'become' if present else 'leave'} {titleid}")
-
-    def running(self):
-        return [a["titleid"] for a in self.state()["apps"]]
-
-    def wait_app_exit(self, titleid, timeout=600, poll=1.0):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if titleid not in self.running():
-                return time.time() - t0
-            time.sleep(poll)
-        raise TimeoutError(f"{titleid} still running after {timeout} s")
+        raise CompletionTimeout(f"vwagent did not come back within {timeout} s")
 
     # ---------- files (FTP on 1338) ----------
-    def ftp(self, attempts=6):
-        """Logged-in FTP session. Retries: SceShell can briefly refuse the session buffer
-        (seen while an app is starting), which closes the connection right after the greeting."""
+    def ftp(self, attempts=None):
+        """Logged-in FTP session (paired key if there is one). Retries: SceShell can briefly refuse the session
+        buffer (seen while an app is starting), which closes the connection right after the greeting."""
+        attempts = attempts or self.ftp_attempts
         for i in range(attempts):
             f = ftplib.FTP()
             try:
-                f.connect(self.host, FTP_PORT, timeout=60)
-                f.login()
+                f.connect(self.host, self.ftp_port, timeout=self.ftp_timeout)
+                if self.key:
+                    kid, sec = self.key
+                    r = f.sendcmd(f"USER {kid}")
+                    if not r.startswith("331 vwa1 "):
+                        if self.proto != 1:
+                            raise AgentError(f"FTP server does not offer key login: {r}")
+                        f.sendcmd("PASS vwa")       # agent 0.3.0: no access control there
+                        return f
+                    sn, cn = r.split()[2], secrets.token_hex(16)
+                    r = f.sendcmd(f"PASS vwa1:{cn}:{mac(sec, 'vwa1', 'ftp', sn, cn, kid)}")
+                    if not hmac.compare_digest(r.split()[-1], mac(sec, "vwa1-proof", "ftp", sn, cn, kid)):
+                        raise AgentError("FTP server did not prove it knows the key")
+                else:
+                    f.login()
+                if self.own_token:
+                    try:
+                        f.sendcmd(f"SITE OWN {self.own_token}")
+                    except ftplib.error_perm:
+                        pass
                 return f
             except (EOFError, ftplib.error_temp, ConnectionError, socket.timeout):
                 try:
@@ -313,20 +797,156 @@ class Agent:
                     raise
                 time.sleep(1 + i)
 
+    def ftp_features(self, f):
+        try:
+            return f.sendcmd("FEAT")
+        except ftplib.all_errors:
+            return ""
+
+    def remote_hash(self, f, remote, offset=None, length=0):
+        """SHA-256 hex of a remote file (or a range) computed on the console; None if the agent has no HASH."""
+        try:
+            r = f.sendcmd(f"HASH {remote}") if offset is None else f.sendcmd(f"SITE HASH {offset} {length} {remote}")
+        except ftplib.error_perm as e:
+            if str(e).startswith(("500", "502", "504")):
+                return None
+            raise
+        return r.split()[3]
+
     def get(self, remote, local=None):
-        buf = io.BytesIO()
-        with self.ftp() as f:
-            f.retrbinary(f"RETR {remote}", buf.write, blocksize=65536)
+        """Download a file and return its bytes; with `local`, it is streamed to disk (see download) and the
+        bytes are read back from there."""
         if local:
-            with open(local, "wb") as o:
-                o.write(buf.getvalue())
-        return buf.getvalue()
+            self.download(remote, local)
+            with open(local, "rb") as f:
+                return f.read()
+        for attempt in (0, 1):
+            buf = io.BytesIO()
+            try:
+                with self.ftp() as f:
+                    f.retrbinary(f"RETR {remote}", buf.write, blocksize=65536)
+                self.io["ftp_in"] += buf.tell()
+                return buf.getvalue()
+            except (OSError, EOFError, ftplib.error_temp):
+                if attempt:
+                    raise
+
+    def download(self, remote, local, resume=True, attempts=None, progress=None):
+        """Stream a remote file to `local` (via local.part, renamed when complete and verified). A broken
+        transfer resumes from what local.part holds, after checking that prefix against the console (SITE HASH)
+        when the agent can. Verified by SHA-256 (agent 0.4.0) or size (0.3.0). Returns a stats dict."""
+        part = local + ".part"
+        attempts = attempts or self.transfer_attempts
+        moved, last = 0, None
+        for attempt in range(attempts):
+            try:
+                with self.ftp() as f:
+                    has_hash = "HASH" in self.ftp_features(f)
+                    size = f.size(remote)
+                    off = os.path.getsize(part) if resume and os.path.exists(part) else 0
+                    if off > size:
+                        off = 0
+                    if off and has_hash and self.remote_hash(f, remote, 0, off) != file_sha256(part, off):
+                        off = 0          # the prefix we have is not the file's: start again
+                    if off and not has_hash:
+                        off = 0          # 0.3.0: cannot check a prefix
+                    with open(part, "r+b" if off else "wb") as o:
+                        o.seek(off)
+                        o.truncate()
+
+                        def w(b):
+                            nonlocal moved
+                            o.write(b)
+                            moved += len(b)
+                            self.io["ftp_in"] += len(b)
+                            if progress:
+                                progress(off + moved, size)
+                        f.retrbinary(f"RETR {remote}", w, blocksize=65536, rest=off or None)
+                    got = os.path.getsize(part)
+                    if got != size:
+                        raise ConnectionError(f"download ended at {got}/{size}")
+                    sha = file_sha256(part)
+                    if has_hash and self.remote_hash(f, remote) != sha:
+                        os.remove(part)
+                        raise ConnectionError("SHA-256 differs from the console's: the file changed or was damaged")
+                os.replace(part, local)
+                return {"bytes": size, "moved": moved, "sha256": sha, "attempts": attempt + 1, "verified": "sha256" if has_hash else "size"}
+            except (OSError, EOFError, ftplib.error_temp) as e:
+                last = e
+                time.sleep(min(1 + attempt, 5))
+        raise AgentError(f"download {remote}: failed after {attempts} attempts: {last}")
+
+    def upload(self, src, remote, resume=True, attempts=None, progress=None):
+        """Stream `src` (a path or bytes) to `remote`: written to remote.part, resumed after a break from the
+        size already there (prefix checked with SITE HASH), verified (SHA-256 on 0.4.0, size on 0.3.0) and then
+        published over `remote` by renaming. If anything fails, the previous `remote` stays as it was.
+        Raises StorageFull on a full card (not retried). Returns a stats dict."""
+        if isinstance(src, (bytes, bytearray, memoryview)):
+            data = bytes(src)
+            size, sha = len(data), hashlib.sha256(data).hexdigest()
+            opener = lambda: io.BytesIO(data)
+        else:
+            size, sha = os.path.getsize(src), file_sha256(src)
+            opener = lambda: open(src, "rb")
+        part = remote + ".part"
+        attempts = attempts or self.transfer_attempts
+        moved, last = 0, None
+        for attempt in range(attempts):
+            try:
+                with self.ftp() as f:
+                    feat = self.ftp_features(f)
+                    has_hash, has_pub = "HASH" in feat, "SITE PUBLISH" in feat
+                    off = 0
+                    if resume and has_hash:
+                        try:
+                            have = f.size(part)
+                        except ftplib.error_perm:
+                            have = 0
+                        if 0 < have <= size and self.remote_hash(f, part, 0, have) == bytes_sha256(opener, have):
+                            off = have
+                    with opener() as fp:
+                        fp.seek(off)
+
+                        def cb(b):
+                            nonlocal moved
+                            moved += len(b)
+                            self.io["ftp_out"] += len(b)
+                            if progress:
+                                progress(off + moved, size)
+                        if off:
+                            f.storbinary(f"STOR {part}", fp, blocksize=65536, callback=cb, rest=off)
+                        else:
+                            f.storbinary(f"STOR {part}", fp, blocksize=65536, callback=cb)
+                    if f.size(part) != size:
+                        raise ConnectionError(f"{part}: size differs after the transfer")
+                    if has_hash:
+                        if self.remote_hash(f, part) != sha:
+                            f.delete(part)
+                            raise ConnectionError(f"{part}: SHA-256 differs after the transfer")
+                    if has_pub:
+                        f.sendcmd(f"SITE PUBLISH {part} {remote} {sha}")
+                    else:
+                        legacy_publish(f, part, remote)
+                    if (self.remote_hash(f, remote) if has_hash else None) not in (None, sha) or f.size(remote) != size:
+                        raise AgentError(f"{remote}: published file does not match")
+                return {"bytes": size, "moved": moved, "resumed_from": off, "sha256": sha, "attempts": attempt + 1,
+                        "verified": "sha256" if has_hash else "size"}
+            except ftplib.error_temp as e:
+                if str(e).startswith("452"):
+                    raise StorageFull(f"{remote}: {e}") from e
+                last = e
+            except (OSError, EOFError) as e:
+                last = e
+            time.sleep(min(1 + attempt, 5))
+        raise AgentError(f"upload {remote}: failed after {attempts} attempts: {last}")
 
     def put(self, local_or_bytes, remote):
-        data = local_or_bytes if isinstance(local_or_bytes, (bytes, bytearray)) else open(local_or_bytes, "rb").read()
+        """Upload a file (path) or bytes; returns the size. Streams and verifies (see upload)."""
+        return self.upload(local_or_bytes, remote)["bytes"]
+
+    def file_hash(self, remote):
         with self.ftp() as f:
-            f.storbinary(f"STOR {remote}", io.BytesIO(data), blocksize=65536)
-        return len(data)
+            return self.remote_hash(f, remote)
 
     def exists(self, remote):
         with self.ftp() as f:
@@ -360,12 +980,67 @@ class Agent:
         return out
 
     def wait_file(self, remote, timeout=600, poll=2.0):
-        t0 = time.time()
-        while time.time() - t0 < timeout:
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
             if self.exists(remote):
-                return time.time() - t0
+                return time.monotonic() - t0
             time.sleep(poll)
-        raise TimeoutError(f"{remote} did not appear within {timeout} s")
+        raise CompletionTimeout(f"{remote} did not appear within {timeout} s")
+
+
+def legacy_publish(f, part, remote):
+    """Rename part over remote on an FTP server without SITE PUBLISH (agent 0.3.0, VitaShell): the old file is
+    moved to remote.vwaold first and put back if the final rename fails."""
+    old = remote + ".vwaold"
+    had = True
+    try:
+        f.size(remote)
+    except ftplib.error_perm:
+        had = False
+    if had:
+        with contextlib.suppress(ftplib.error_perm):
+            f.delete(old)
+        f.rename(remote, old)
+    try:
+        f.rename(part, remote)
+    except ftplib.all_errors:
+        if had:
+            with contextlib.suppress(ftplib.all_errors):
+                f.rename(old, remote)
+        raise
+    if had:
+        with contextlib.suppress(ftplib.error_perm):
+            f.delete(old)
+
+
+def file_sha256(path, limit=None):
+    h = hashlib.sha256()
+    left = limit
+    with open(path, "rb") as f:
+        while True:
+            n = 1 << 20 if left is None else min(1 << 20, left)
+            if n == 0:
+                break
+            b = f.read(n)
+            if not b:
+                break
+            h.update(b)
+            if left is not None:
+                left -= len(b)
+    return h.hexdigest()
+
+
+def bytes_sha256(opener, limit):
+    h = hashlib.sha256()
+    with opener() as f:
+        left = limit
+        while left:
+            b = f.read(min(1 << 20, left))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
 
 
 def write_png(path, w, h, rgba):
@@ -375,6 +1050,7 @@ def write_png(path, w, h, rgba):
         row = bytearray(rgba[y * stride:(y + 1) * stride])
         row[3::4] = b"\xff" * w  # framebuffers often leave alpha at 0
         rows += b"\x00" + row
+
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
@@ -383,27 +1059,173 @@ def write_png(path, w, h, rgba):
         f.write(png)
 
 
+# ---------- jobs: bounded, resumable test runs (no general remote shell) ----------
+JOB_OPS = {"upload", "launch", "wait_file", "wait_exit", "wait_foreground", "collect", "close", "screenshot", "press",
+           "sleep"}
+JOB_MAX_STEPS, JOB_MAX_WAIT = 64, 4 * 3600
+
+
+class JobError(AgentError):
+    pass
+
+
+def _job_remote_ok(p):
+    return isinstance(p, str) and p.startswith("/ux0:/") and "/../" not in p + "/" and not p.lower().startswith(
+        ("/ux0:/tai", "/ux0:/data/vwagent"))
+
+
+def validate_job(spec):
+    steps = spec.get("steps")
+    if not isinstance(steps, list) or not 0 < len(steps) <= JOB_MAX_STEPS:
+        raise JobError(f"a job has 1..{JOB_MAX_STEPS} steps")
+    for i, s in enumerate(steps):
+        op = s.get("op")
+        if op not in JOB_OPS:
+            raise JobError(f"step {i}: unknown op {op!r} (allowed: {', '.join(sorted(JOB_OPS))})")
+        rk = {"upload": "dst", "wait_file": "path", "collect": "src"}.get(op)
+        if rk and not _job_remote_ok(s.get(rk)):
+            raise JobError(f"step {i}: remote path {s.get(rk)!r} must be under /ux0:/ (not tai or the agent's data)")
+        if not 0 <= float(s.get("timeout", 0)) <= JOB_MAX_WAIT:
+            raise JobError(f"step {i}: timeout must be 0..{JOB_MAX_WAIT} s")
+    return steps
+
+
+class Job:
+    """Runs a JSON job spec step by step and keeps a journal (JSON, rewritten atomically after each event), so an
+    interrupted run can be resumed: finished steps are skipped, uploads resume, and a mutation whose outcome was
+    not confirmed is checked against the console's state, never blindly repeated (--retry-unknown to force)."""
+
+    def __init__(self, agent, spec, journal_path, retry_unknown=False, out=print):
+        self.a, self.spec, self.jp, self.retry_unknown, self.out = agent, spec, journal_path, retry_unknown, out
+        self.steps = validate_job(spec)
+        self.j = {"job": spec.get("name", "job"), "steps": [{} for _ in self.steps], "events": []}
+        if os.path.exists(journal_path):
+            with open(journal_path) as f:
+                old = json.load(f)
+            if old.get("spec_sha") == self._spec_sha():
+                self.j = old
+        self.j["spec_sha"] = self._spec_sha()
+
+    def _spec_sha(self):
+        return hashlib.sha256(json.dumps(self.spec, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _save(self):
+        tmp = self.jp + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.j, f, indent=1)
+        os.replace(tmp, self.jp)
+
+    def _event(self, i, status, **kw):
+        ev = dict(t=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), step=i, status=status, **kw)
+        self.j["events"].append(ev)
+        self.j["events"] = self.j["events"][-500:]
+        self.j["steps"][i].update(status=status, **kw)
+        self._save()
+        self.out(json.dumps(ev))
+
+    def run(self):
+        for i, s in enumerate(self.steps):
+            st = self.j["steps"][i].get("status")
+            if st == "done":
+                continue
+            if st in ("started", "unknown") and s["op"] in ("launch", "close", "press"):
+                if self._confirmed(s):
+                    self._event(i, "done", note="confirmed from the console's state after an interruption")
+                    continue
+                if not self.retry_unknown:
+                    self._event(i, "unknown", error="the step was interrupted and its effect is not visible; "
+                                                    "re-run with --retry-unknown to send it again")
+                    raise JobError(f"step {i} ({s['op']}): outcome unknown")
+            self._event(i, "started", op=s["op"])
+            try:
+                res = self._do(s)
+            except OutcomeUnknown as e:
+                self._event(i, "unknown", error=str(e))
+                raise JobError(f"step {i} ({s['op']}): {e}") from e
+            except (AgentError, OSError, ftplib.all_errors) as e:
+                self._event(i, "failed", error=f"{type(e).__name__}: {e}")
+                raise JobError(f"step {i} ({s['op']}): {e}") from e
+            self._event(i, "done", result=res)
+        self.j["io"] = dict(self.a.io)
+        self._save()
+        return self.j
+
+    def _confirmed(self, s):
+        try:
+            if s["op"] == "launch":
+                return s["titleid"] in self.a.running()
+            if s["op"] == "close":
+                return s.get("titleid", "") not in self.a.running() if s.get("titleid") else not self.a.running()
+        except (AgentError, OSError):
+            pass
+        return False
+
+    def _do(self, s):
+        a, op, to = self.a, s["op"], float(s.get("timeout", 60))
+        if op == "upload":
+            return a.upload(s["src"], s["dst"])
+        if op == "collect":
+            return a.download(s["src"], s["dst"])
+        if op == "launch":
+            return a.launch(s["titleid"], s.get("keep", False), wait=to)
+        if op == "close":
+            return a.close(s.get("titleid", ""), wait=to)
+        if op == "press":
+            return a.press(s["buttons"], int(s.get("ms", 120)))
+        if op == "wait_file":
+            return round(a.wait_file(s["path"], to, float(s.get("poll", 2))), 1)
+        if op == "wait_exit":
+            return round(a.wait_app_exit(s["titleid"], to), 1)
+        if op == "wait_foreground":
+            return round(a.wait_foreground(s["titleid"], to), 1)
+        if op == "screenshot":
+            return a.screenshot_png(s["dst"])
+        if op == "sleep":
+            time.sleep(min(to, JOB_MAX_WAIT))
+            return to
+
+
 def main(argv):
-    host = DEFAULT_HOST
-    if len(argv) > 1 and argv[0] == "--host":
-        host, argv = argv[1], argv[2:]
+    host, key = DEFAULT_HOST, None
+    while argv and argv[0] in ("--host", "--key", "--key-file"):
+        if argv[0] == "--host":
+            host = argv[1]
+        elif argv[0] == "--key":
+            key = load_key(argv[1])
+        else:
+            os.environ["VWA_KEY_FILE"] = argv[1]
+        argv = argv[2:]
     if not argv:
         print(__doc__)
         return 2
-    a = Agent(host)
+    a = Agent(host, key=key)
     cmd, args = argv[0], argv[1:]
     if cmd == "ping":
         print(a.ping())
-    elif cmd == "state":
-        print(json.dumps(a.state(), indent=1))
+    elif cmd == "hello":
+        a.probe()
+        print(json.dumps(a.info, indent=1) if a.info else "agent 0.3.0 (protocol 1): no hello")
+    elif cmd in ("state", "stats"):
+        print(json.dumps(getattr(a, cmd)(), indent=1))
+    elif cmd == "caps":
+        print(json.dumps(a.caps(), indent=1))
     elif cmd == "screenshot":
         out = args[0] if args else time.strftime("vita_%Y%m%d_%H%M%S.png")
         info = a.screenshot_png(out)
         print(out, info)
+    elif cmd == "capture":
+        x, y, w, h = map(int, args[:4])
+        step = int(args[4]) if len(args) > 4 and args[4].isdigit() else 1
+        info, data, end = a.capture(x, y, w, h, step)
+        if args[-1].endswith(".png"):
+            write_png(args[-1], info["ow"], info["oh"], data)
+        print(json.dumps({"header": info, "end": end, "bytes": len(data)}))
     elif cmd == "launch":
         print(a.launch(args[0], len(args) > 1 and args[1] == "keep"))
     elif cmd == "close":
         print(a.close(args[0] if args else ""))
+    elif cmd == "running":
+        print(" ".join(a.running()))
     elif cmd == "press":
         print(a.press(args[0], int(args[1]) if len(args) > 1 else 120))
     elif cmd == "hold":
@@ -413,7 +1235,8 @@ def main(argv):
     elif cmd == "swipe":
         print(a.swipe(*map(int, args[:6])))
     elif cmd == "locked":
-        print(a.lock_screen_showing())
+        st = {}
+        print(a.lock_screen_showing(st), st)
     elif cmd == "unlock":
         print(a.unlock())
     elif cmd == "release":
@@ -426,11 +1249,29 @@ def main(argv):
         print(a.screen_hold(int(args[0]) if args else 0))
     elif cmd == "reboot":
         r = a.reboot(wait="--no-wait" not in args)
-        print("rebooting" if r is None else f"back after {r + BOOT_QUIET_S:.0f} s")
+        print("rebooting" if r is None else f"back after {r + BOOT_QUIET_S:.0f} s (new boot confirmed)")
     elif cmd == "wait-up":
         print(f"up after {a.wait_up(int(args[0]) if args else 180):.0f} s")
-    elif cmd in ("disable", "enable"):
+    elif cmd in ("disable", "enable", "keys"):
         print(a.raw(cmd))
+    elif cmd == "measure":
+        print(a.measure(None if not args or args[0] == "status" else args[0] == "on"))
+    elif cmd in ("own", "req", "revoke", "authmode"):
+        print(a.raw(" ".join([cmd] + args)))
+    elif cmd == "pair":
+        save = None
+        if "--save" in args:
+            k = args.index("--save")
+            save, args = args[k + 1], args[:k] + args[k + 2:]
+        j = json.loads(a.raw("pair " + " ".join(args)))
+        line = f"{j['id']}:{j['secret']}"
+        if save:
+            fd = os.open(save, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(line + "\n")
+            print(f"paired {j['id']} ({j['scopes']}); key saved to {save}")
+        else:
+            print(line)
     elif cmd == "log-tail":
         txt = a.get("/ux0:/data/vwagent/log.txt").decode(errors="replace").splitlines()
         print("\n".join(txt[-int(args[0] if args else 30):]))
@@ -438,14 +1279,28 @@ def main(argv):
         for e in a.ls(args[0] if args else "/"):
             print(("d " if e["dir"] else "  ") + f"{e['size']:>12} {e['name']}")
     elif cmd == "get":
-        data = a.get(args[0], args[1] if len(args) > 1 else os.path.basename(args[0]))
-        print(f"{len(data)} bytes")
+        local = args[1] if len(args) > 1 else os.path.basename(args[0])
+        print(json.dumps(a.download(args[0], local)))
     elif cmd == "put":
-        print(f"{a.put(args[0], args[1])} bytes")
+        print(json.dumps(a.upload(args[0], args[1])))
+    elif cmd == "hash":
+        print(a.file_hash(args[0]))
     elif cmd == "rm":
         a.rm(args[0])
     elif cmd == "mkdir":
         a.mkdir(args[0])
+    elif cmd == "job":
+        if args[0] == "status":
+            with open(args[1]) as f:
+                j = json.load(f)
+            for i, s in enumerate(j["steps"]):
+                print(i, s.get("status", "pending"), s.get("op", ""), s.get("error", ""))
+            return 0
+        spec_path = args[1]
+        with open(spec_path) as f:
+            spec = json.load(f)
+        jp = args[args.index("--journal") + 1] if "--journal" in args else spec_path + ".journal.json"
+        Job(a, spec, jp, retry_unknown="--retry-unknown" in args).run()
     elif cmd == "raw":
         print(a.raw(" ".join(args)))
     else:
@@ -457,6 +1312,9 @@ def main(argv):
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (AgentError, TimeoutError, OSError) as e:
+    except OutcomeUnknown as e:
+        print(f"outcome unknown: {e}", file=sys.stderr)
+        sys.exit(3)
+    except (AgentError, TimeoutError, OSError, ftplib.all_errors) as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)

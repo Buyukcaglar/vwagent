@@ -15,3 +15,10 @@ host/config_backup_*.txt
 # Python
 __pycache__/
 .vwa_host
+
+# install.py backups of replaced files and configs; pairing keys; partial transfers
+host/backups/
+host/.vwa_key
+*.part
+*.journal.json
+host/hwgates/results/

@@ -20,7 +20,7 @@ declare -A DEPS=(
   [test_ldrrec]=""
   [test_dispatch]="$P/dispatch.c $P/reqtab.c $P/owner.c $P/auth.c $P/sha256.c $P/proto.c"
 )
-TSAN="test_gesture test_lease test_owner"
+TSAN="test_gesture test_lease test_owner test_auth"
 fail=0
 pass=0
 run() {   # name variant flags...

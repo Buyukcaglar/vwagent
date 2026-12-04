@@ -23,6 +23,7 @@
 #include "../common/vwaldr.h"
 #include <psp2/ctrl.h>
 #include <psp2/io/fcntl.h>
+#include <psp2/io/dirent.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
@@ -35,6 +36,7 @@ Keepawake g_keep = {1};
 ReqTab g_rt;
 Owner g_own;
 AuthStore g_auth;
+AuthStore g_auth_scratch;
 Health g_health;
 Stats g_stats;
 VwaKInfo g_kinfo;
@@ -79,7 +81,23 @@ static char auth_text[4096];
 static void auth_load(void) {
   file_recover_new(AUTH_FILE);
   int n = file_read_all(AUTH_FILE, auth_text, sizeof(auth_text));
-  if (n == -1) { g_auth_state = 0; alog("access: legacy (no credential store): every client has every scope"); return; }
+  if (n == -1) {
+    /* "No store" means legacy only if the agent's directory on ux0: is there and readable (log_init made it
+     * at start). Without it (memory card missing, ux0 not mounted, card error) a store may well exist and
+     * simply cannot be seen: fail closed to observe-only instead of granting every scope. Mutations, pairing
+     * and maintenance then need the card back and a reboot (or the console: L+R+Triangle). */
+    SceUID d = sceIoDopen(VWA_DIR);
+    if (d >= 0) {
+      sceIoDclose(d);
+      g_auth_state = 0;
+      alog("access: legacy (no credential store): every client has every scope");
+      return;
+    }
+    g_auth.anon = SC_OBSERVE;
+    g_auth_state = -2;
+    alog("access: %s not readable (0x%08x; memory card missing?): failing closed to observe-only", VWA_DIR, d);
+    return;
+  }
   if (n < 0 || auth_parse(&g_auth, auth_text, n) < 0) {
     /* fail closed: a store exists but cannot be used. Recovery needs the console (README). */
     g_auth.anon = 0;
@@ -181,6 +199,7 @@ static int main_thread(SceSize args, void *argp) {
   rt_init(&g_rt);
   own_init(&g_own);
   auth_init(&g_auth);
+  auth_init(&g_auth_scratch);   /* once: auth_init creates kernel objects */
   auth_load();
   __atomic_store_n(&g_health.ready, 1, __ATOMIC_RELEASE);
 

@@ -41,12 +41,14 @@ extern Keepawake g_keep;
 extern ReqTab g_rt;
 extern Owner g_own;
 extern AuthStore g_auth;
+extern AuthStore g_auth_scratch;   /* working copy for auth_change, initialised once with g_auth */
 extern Health g_health;
 extern Stats g_stats;
 extern VwaKInfo g_kinfo;
 extern char g_boot_id[17];
 extern int g_allow_unvalidated;   /* ux0:data/vwagent/allow_unvalidated existed at start */
-extern int g_auth_state;          /* 0 legacy default (no store), 1 loaded, -1 unreadable/malformed: failed closed */
+extern int g_auth_state;          /* 0 legacy default (no store), 1 loaded, -1 unreadable/malformed: failed closed,
+                                    -2 ux0:data/vwagent not readable (card missing?): failed closed to observe */
 
 int agent_kernel_ok(void);
 void agent_touch(void);                            /* client activity (screen lease) */

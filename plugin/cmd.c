@@ -113,7 +113,7 @@ static void h_hello(Sess *s, char *arg) {
   jb_str(&j, VWA_BUILD_ID);
   jb_add(&j, ",\"boot_id\":\"%s\",\"uptime_ms\":%llu,\"nonce\":\"%s\",", g_boot_id, now_us() / 1000, s->snonce);
   jb_add(&j, "\"auth\":{\"anon\":\"%s\",\"session\":\"%s\",\"authed\":%s,\"store\":\"%s\"},", sc, ss, s->authed ? "true" : "false",
-         g_auth_state == 1 ? "loaded" : g_auth_state < 0 ? "failed-closed" : "legacy");
+         g_auth_state == 1 ? "loaded" : g_auth_state == -2 ? "no-card-observe" : g_auth_state < 0 ? "failed-closed" : "legacy");
   jb_add(&j, "\"kernel\":");
   kernel_json(&j);
   jb_add(&j, ",\"loader\":");
@@ -765,6 +765,19 @@ static void h_update(Sess *s, char *arg) {
              li.active, li.pending, li.booted ? li.booted : '-', li.seq);
 }
 
+/* Every credential store change (pair, revoke, authmode) is one auth_change: one lock, created with g_auth
+ * at start, around read - modify - save, so concurrent changes cannot lose each other. g_auth only changes
+ * once the new text is saved. */
+static char store_text[4096];
+static int store_change(int (*fn)(AuthStore *, const void *), const void *arg) {
+  return auth_change(&g_auth, &g_auth_scratch, store_text, sizeof(store_text), fn, arg, auth_store_commit);
+}
+typedef struct { const char *id; uint32_t sc; const uint8_t *secret; const char *label; } PairArg;
+static int do_pair(AuthStore *a, const void *arg) {
+  const PairArg *pa = arg;
+  return auth_add(a, pa->id, pa->sc, pa->secret, pa->label);
+}
+
 /* the credential store is changed by writing the new text first; g_auth only changes once it is saved */
 static void h_pair(Sess *s, char *arg) {
   char id[AUTH_ID + 2], sc_s[40];
@@ -777,20 +790,8 @@ static void h_pair(Sess *s, char *arg) {
   while (*p == ' ') p++;
   uint8_t secret[AUTH_SECRET];
   if (sceKernelGetRandomNumber(secret, sizeof(secret)) < 0) { sess_reply(s, "ERR E_INTERNAL no random source"); return; }
-  static AuthStore tmp;   /* sessions are serialised by the ownership/global check only: guard with a lock */
-  static SceKernelLwMutexWork m;
-  static int m_ready;
-  if (!m_ready) { sceKernelCreateLwMutex(&m, "vwa_pair", 0, 0, NULL); m_ready = 1; }
-  static char text[4096];
-  sceKernelLockLwMutex(&m, 1, NULL);
-  int n = auth_format(&g_auth, text, sizeof(text)), r = -1;
-  auth_init(&tmp);
-  if (n > 0 && auth_parse(&tmp, text, n) == 0 && (r = auth_add(&tmp, id, sc, secret, p)) == 0) {
-    n = auth_format(&tmp, text, sizeof(text));
-    r = n > 0 ? auth_store_commit(text, n) : -1;
-  }
-  memset(text, 0, sizeof(text));
-  sceKernelUnlockLwMutex(&m, 1);
+  PairArg pa = {id, sc, secret, p};
+  int r = store_change(do_pair, &pa);
   if (r == -2) { sess_reply(s, "ERR E_EXISTS key id '%s' exists (revoke it first)", id); return; }
   if (r < 0) { sess_reply(s, "ERR E_SAVE could not save the credential store (%d); nothing changed", r); return; }
   char hex[2 * AUTH_SECRET + 1];
@@ -813,23 +814,6 @@ static void h_keys(Sess *s, char *arg) {
   reply_json(s, &j);
 }
 
-static int store_change(int (*fn)(AuthStore *, const void *), const void *arg) {
-  static AuthStore tmp;
-  static char text[4096];
-  static SceKernelLwMutexWork m;
-  static int m_ready;
-  if (!m_ready) { sceKernelCreateLwMutex(&m, "vwa_authc", 0, 0, NULL); m_ready = 1; }
-  sceKernelLockLwMutex(&m, 1, NULL);
-  int n = auth_format(&g_auth, text, sizeof(text)), r = -1;
-  auth_init(&tmp);
-  if (n > 0 && auth_parse(&tmp, text, n) == 0 && (r = fn(&tmp, arg)) == 0) {
-    n = auth_format(&tmp, text, sizeof(text));
-    r = n > 0 ? auth_store_commit(text, n) : -1;
-  }
-  memset(text, 0, sizeof(text));
-  sceKernelUnlockLwMutex(&m, 1);
-  return r;
-}
 static int do_revoke(AuthStore *a, const void *id) { return auth_revoke(a, (const char *)id); }
 static int do_anon(AuthStore *a, const void *sc) { return auth_set_anon(a, *(const uint32_t *)sc); }
 
@@ -846,7 +830,7 @@ static void h_authmode(Sess *s, char *arg) {
   char sc[40];
   if (!*arg) {
     scopes_str(auth_anon(&g_auth), sc, sizeof(sc));
-    sess_reply(s, "OK {\"anon\":\"%s\",\"store\":\"%s\",\"keys\":%d}", sc, g_auth_state == 1 ? "loaded" : g_auth_state < 0 ? "failed-closed" : "legacy",
+    sess_reply(s, "OK {\"anon\":\"%s\",\"store\":\"%s\",\"keys\":%d}", sc, g_auth_state == 1 ? "loaded" : g_auth_state == -2 ? "no-card-observe" : g_auth_state < 0 ? "failed-closed" : "legacy",
                auth_count(&g_auth, 0));
     return;
   }

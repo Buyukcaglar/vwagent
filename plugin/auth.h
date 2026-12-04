@@ -27,13 +27,14 @@ enum { SC_OBSERVE = 1, SC_CONTROL = 2, SC_MAINT = 4, SC_ALL = 7, SC_DENY = 0x100
 typedef struct { char id[AUTH_ID]; uint32_t scopes; uint8_t secret[AUTH_SECRET]; char label[AUTH_LABEL]; int inuse; } AuthKey;
 typedef struct {
   vwa_mutex_t m;
+  vwa_mutex_t cm;                  /* serialises auth_change (read-modify-commit) */
   uint32_t anon;
   AuthKey k[AUTH_KEYS];
   uint32_t gen;
   uint32_t ok, failed;
 } AuthStore;
 
-void auth_init(AuthStore *a);                       /* legacy: anon = all, no keys */
+void auth_init(AuthStore *a);                       /* legacy: anon = all, no keys. Creates the locks: once per store */
 int auth_parse(AuthStore *a, const char *text, int len);   /* 0 ok, -1 malformed (store left unchanged) */
 int auth_format(AuthStore *a, char *out, int cap);  /* bytes or -1 */
 int scopes_parse(const char *s, uint32_t *out);     /* "observe,control,maint" | "all" | "none" */
@@ -51,8 +52,27 @@ int auth_verify(AuthStore *a, const char *id, const char *ctx, const char *snonc
                 const char *mac_hex, uint32_t *scopes, char *proof_hex);
 void auth_list(AuthStore *a, char *out, int cap);   /* JSON array of {id, scopes, label} */
 
-/* FTP path policy: the scope a session needs for a read (write = 0) or a write of a Vita path
- * ("ux0:data/x" or "ux0:/data/x"), or SC_DENY. */
+/* One change of the credential store (pair, revoke, authmode): under a's change lock, format a, parse it
+ * into scratch (an AuthStore initialised once, never shared), apply fn to scratch, format it into text and
+ * hand that to commit (which saves it and loads it into a). Every change goes through here, so two changes
+ * can never both start from the same old store. fn's and commit's results are returned (0 ok); text and the
+ * scratch keys are wiped. */
+int auth_change(AuthStore *a, AuthStore *scratch, char *text, int cap, int (*fn)(AuthStore *, const void *),
+                const void *arg, int (*commit)(const char *text, int len));
+
+/* FTP login. USER calls ftp_login_reset (back to the unauthenticated scopes); PASS calls ftp_login with the
+ * USER argument and the nonce sent in reply to it. "vwa1:<cnonce>:<hmac>" logs in with the key's scopes,
+ * anything else with the unauthenticated ones. Every outcome sets *scopes and *authed: a failed login
+ * drops the session to the unauthenticated scopes. proof_hex: 65 bytes, set for FTP_LOGIN_KEY. */
+enum { FTP_LOGIN_KEY = 1, FTP_LOGIN_ANON = 0, FTP_LOGIN_FAIL = -1, FTP_LOGIN_ANON_REFUSED = -2 };
+void ftp_login_reset(AuthStore *a, uint32_t *scopes, int *authed);
+int ftp_login(AuthStore *a, const char *user, const char *snonce, const char *pass, uint32_t *scopes, int *authed,
+              char *proof_hex);
+
+/* FTP path policy: the scope a session needs for a read (write = 0), a write (write = 1) or a rename/removal
+ * (write = 2: source and destination of RNFR/RNTO, DELE, RMD, SITE PUBLISH) of a Vita path ("ux0:data/x" or
+ * "ux0:/data/x"), or SC_DENY. For write = 2 the path also needs the scope of every protected path below it,
+ * and an ancestor of the credential store is denied. */
 uint32_t ftp_path_scope(const char *vita_path, int write);
 
 #endif

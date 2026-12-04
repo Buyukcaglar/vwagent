@@ -109,8 +109,9 @@ static int to_vita(const char *ftp, char *out) {
   return 1;
 }
 
-/* resolve + policy. 1 = vp is a Vita path the session may use; 0 = root ("/", reads only); -1 = refused
- * (the reply was sent, the passive socket dropped). */
+/* resolve + policy. write: 0 read, 1 write, 2 rename/remove (auth.h ftp_path_scope). 1 = vp is a Vita path
+ * the session may use; 0 = root ("/", reads only); -1 = refused (the reply was sent, the passive socket
+ * dropped). */
 static int path_for(Ftp *f, const char *arg, int write, char *fp, char *vp) {
   if (resolve(f, arg, fp) < 0) { reply(f, "501 Path too long"); pasv_drop(f); return -1; }
   if (!to_vita(fp, vp)) {
@@ -136,14 +137,26 @@ static int path_for(Ftp *f, const char *arg, int write, char *fp, char *vp) {
   return 1;
 }
 
+/* Accepts the passive data connection. Only the control connection's peer may connect: anyone else on the
+ * LAN could otherwise race the client to the announced port and read or supply the data. A stranger
+ * closes the data channel (the caller replies 425); the client retries with a new PASV. */
 static int data_open(Ftp *f) {
   if (f->pasv < 0) return -1;
-  SceNetSockaddrIn a;
-  unsigned int al = sizeof(a);
+  SceNetSockaddrIn a, c;
+  unsigned int al = sizeof(a), cl = sizeof(c);
+  memset(&a, 0, sizeof(a));
+  memset(&c, 0, sizeof(c));
   int d = sceNetAccept(f->pasv, (SceNetSockaddr *)&a, &al);
   sceNetSocketClose(f->pasv);
   f->pasv = -1;
-  if (d >= 0) sock_timeout(d, 60);
+  if (d < 0) return d;
+  if (sceNetGetpeername(f->ctrl, (SceNetSockaddr *)&c, &cl) < 0 || a.sin_addr.s_addr != c.sin_addr.s_addr) {
+    unsigned char *x = (unsigned char *)&a.sin_addr.s_addr;
+    alog("ftp: data connection from %u.%u.%u.%u is not the control peer: dropped", x[0], x[1], x[2], x[3]);
+    sceNetSocketClose(d);
+    return -1;
+  }
+  sock_timeout(d, 60);
   return d;
 }
 
@@ -377,7 +390,7 @@ static void site_publish(Ftp *f, char *arg) {
     return;
   }
   char fa[PATH_MAX_], va[PATH_MAX_], fb[PATH_MAX_], vb[PATH_MAX_], old[PATH_MAX_ + 8], got[65];
-  if (path_for(f, a, 1, fa, va) <= 0 || path_for(f, b, 1, fb, vb) <= 0) return;
+  if (path_for(f, a, 2, fa, va) <= 0 || path_for(f, b, 2, fb, vb) <= 0) return;   /* both are renamed */
   if (n3 > 0) {
     unsigned long long end;
     for (int i = 0; hx[i]; i++) if (hx[i] >= 'A' && hx[i] <= 'F') hx[i] += 32;
@@ -405,38 +418,21 @@ static void site_publish(Ftp *f, char *arg) {
 }
 
 static void do_login(Ftp *f, const char *pass) {
-  /* "PASS vwa1:<cnonce>:<hmac>" after "USER <key id>"; anything else gets the unauthenticated scopes */
-  if (!strncmp(pass, "vwa1:", 5)) {
-    char cn[72], mac[72];
-    const char *c = pass + 5, *m = strchr(c, ':');
-    uint32_t sc = 0;
-    char proof[65];
-    int ok = m && m - c > 0 && m - c < (int)sizeof(cn) && strlen(m + 1) < sizeof(mac) && f->snonce[0];
-    if (ok) {
-      memcpy(cn, c, m - c);
-      cn[m - c] = 0;
-      str_copy(mac, m + 1, sizeof(mac));
-      ok = auth_verify(&g_auth, f->user, "ftp", f->snonce, cn, mac, &sc, proof) == 0;
-    }
-    f->snonce[0] = 0;
-    if (!ok) {
-      sceKernelDelayThread(300 * 1000);
-      alog("ftp auth: failed for '%s'", f->user);
-      reply(f, "530 Login incorrect");
-      return;
-    }
-    f->scopes = sc;
-    f->authed = 1;
+  /* "PASS vwa1:<cnonce>:<hmac>" after "USER <key id>"; anything else gets the unauthenticated scopes.
+   * The decision (and the reset to anonymous on a failed login) is ftp_login in auth.c (host-tested). */
+  char proof[65];
+  int r = ftp_login(&g_auth, f->user, f->snonce, pass, &f->scopes, &f->authed, proof);
+  f->snonce[0] = 0;
+  if (r == FTP_LOGIN_FAIL) {
+    sceKernelDelayThread(300 * 1000);
+    alog("ftp auth: failed for '%s'", f->user);
+    reply(f, "530 Login incorrect");
+  } else if (r == FTP_LOGIN_ANON_REFUSED) reply(f, "530 Login incorrect (this agent requires a paired key)");
+  else if (r == FTP_LOGIN_KEY) {
     char ss[40];
-    scopes_str(sc, ss, sizeof(ss));
+    scopes_str(f->scopes, ss, sizeof(ss));
     reply(f, "230 Logged in as %s (%s) proof %s", f->user, ss, proof);
-    return;
-  }
-  uint32_t anon = auth_anon(&g_auth);
-  if (!anon) { reply(f, "530 Login incorrect (this agent requires a paired key)"); return; }
-  f->scopes = anon;
-  f->authed = 0;
-  reply(f, "230 Logged in");
+  } else reply(f, "230 Logged in");
 }
 
 static int session(SceSize args, void *argp) {
@@ -485,6 +481,7 @@ static int session(SceSize args, void *argp) {
     if (!strcmp(line, "USER")) {
       str_copy(f->user, arg, sizeof(f->user));
       f->snonce[0] = 0;
+      ftp_login_reset(&g_auth, &f->scopes, &f->authed);   /* a new login starts from the anonymous scopes */
       if (auth_id_ok(arg) && agent_random_hex(f->snonce, 16) == 0) reply(f, "331 vwa1 %s", f->snonce);
       else reply(f, "331 Password required");
     }
@@ -526,7 +523,7 @@ static int session(SceSize args, void *argp) {
     }
     else if (!strcmp(line, "HASH")) cmd_hash(f, arg, 0, 0);
     else if (!strcmp(line, "DELE")) {
-      if (path_for(f, arg, 1, fp, vp) <= 0) continue;
+      if (path_for(f, arg, 2, fp, vp) <= 0) continue;
       int r = sceIoRemove(vp);
       if (r >= 0) reply(f, "250 Deleted");
       else reply(f, "550 Cannot delete (0x%08x)", r);
@@ -539,20 +536,20 @@ static int session(SceSize args, void *argp) {
       else reply(f, "550 Cannot create directory (0x%08x)", r);
     }
     else if (!strcmp(line, "RMD") || !strcmp(line, "XRMD")) {
-      if (path_for(f, arg, 1, fp, vp) <= 0) continue;
+      if (path_for(f, arg, 2, fp, vp) <= 0) continue;
       int r = sceIoRmdir(vp);
       if (r >= 0) reply(f, "250 Removed");
       else reply(f, "550 Cannot remove directory (0x%08x)", r);
     }
     else if (!strcmp(line, "RNFR")) {
       f->rnfr[0] = 0;
-      if (path_for(f, arg, 1, fp, vp) <= 0) continue;
+      if (path_for(f, arg, 2, fp, vp) <= 0) continue;
       str_copy(f->rnfr, fp, sizeof(f->rnfr));
       reply(f, "350 Ready for RNTO");
     }
     else if (!strcmp(line, "RNTO")) {
       if (!f->rnfr[0]) { reply(f, "503 RNFR first"); continue; }
-      if (path_for(f, arg, 1, fp2, vp2) <= 0) { f->rnfr[0] = 0; continue; }
+      if (path_for(f, arg, 2, fp2, vp2) <= 0) { f->rnfr[0] = 0; continue; }
       to_vita(f->rnfr, vp);
       int r = sceIoRename(vp, vp2);
       f->rnfr[0] = 0;

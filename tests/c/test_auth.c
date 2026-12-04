@@ -1,12 +1,37 @@
 /* WP9: SHA-256/HMAC vectors, key store parse/format, challenge-response, lockout guards, FTP path policy */
 #include "t.h"
 #include <stdlib.h>
+#include <stdint.h>
+#include <pthread.h>
 #include "../../plugin/auth.h"
 #include "../../plugin/sha256.h"
 #include "../../plugin/proto.h"
 
 static void sha_hex(const void *d, size_t n, char *out) { Sha256 s; uint8_t h[32]; sha256_init(&s); sha256_update(&s, d, n); sha256_final(&s, h); hex_encode(h, 32, out); }
 static void hmac_hex(const void *k, size_t kl, const void *d, size_t n, char *out) { uint8_t h[32]; hmac_sha256(k, kl, d, n, h); hex_encode(h, 32, out); }
+
+/* auth_change from several threads at once (pair/revoke/authmode sessions): one lock around the whole
+ * read-modify-commit, so no change is lost; TSAN checks the locking (tests/run_c_tests.sh) */
+static AuthStore live, scratch;
+static char change_text[4096];
+static int commits;
+static int commit_live(const char *t, int n) { commits++; return auth_parse(&live, t, n) < 0 ? -10 : 0; }
+typedef struct { char id[32]; uint8_t sec[32]; } AddArg;
+static int do_add(AuthStore *a, const void *arg) { const AddArg *x = arg; return auth_add(a, x->id, SC_OBSERVE, x->sec, "t"); }
+static int do_rev(AuthStore *a, const void *arg) { return auth_revoke(a, (const char *)arg); }
+static void *changer(void *p) {
+  int t = (int)(intptr_t)p;
+  for (int i = 0; i < 3; i++) {
+    AddArg x;
+    snprintf(x.id, sizeof(x.id), "t%dk%d", t, i);
+    memset(x.sec, t * 16 + i, sizeof(x.sec));
+    auth_change(&live, &scratch, change_text, sizeof(change_text), do_add, &x, commit_live);
+  }
+  char gone[32];
+  snprintf(gone, sizeof(gone), "t%dk0", t);
+  auth_change(&live, &scratch, change_text, sizeof(change_text), do_rev, gone, commit_live);
+  return NULL;
+}
 
 int main(void) {
   char h[65];
@@ -103,5 +128,78 @@ int main(void) {
   CHECK_EQ(ftp_path_scope("ux0:data/../tai/x", 1), SC_DENY);
   CHECK_EQ(ftp_path_scope("ux0:data/./x", 0), SC_DENY);
   CHECK_EQ(ftp_path_scope("ux0:data/.hidden", 1), SC_CONTROL);
+  /* stores moved aside by a reset are as unreachable as the store */
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent/auth.reset1/keys.txt", 0), SC_DENY);
+  CHECK_EQ(ftp_path_scope("UX0:/data/vwagent/AUTH.RESET12", 0), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent/auth.reset1", 2), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent/auth_reset", 1), SC_MAINT);   /* the reset flag file itself */
+  CHECK_EQ(ftp_path_scope("", 0), SC_DENY);
+  /* rename/remove (2) of an ancestor: the strongest scope below it, or denied above the store */
+  CHECK_EQ(ftp_path_scope("ux0:data", 1), SC_CONTROL);                    /* a plain write is unchanged */
+  CHECK_EQ(ftp_path_scope("ux0:data", 2), SC_DENY);                       /* RNFR ux0:data (-> ux0:d2) */
+  CHECK_EQ(ftp_path_scope("ux0:/DATA/", 2), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent", 2), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:", 2), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:/", 2), SC_DENY);
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent/log.txt", 2), SC_MAINT);
+  CHECK_EQ(ftp_path_scope("ux0:data/other", 2), SC_CONTROL);
+  CHECK_EQ(ftp_path_scope("ux0:dat", 2), SC_CONTROL);                     /* not a component prefix */
+  CHECK_EQ(ftp_path_scope("ux0:d2", 2), SC_CONTROL);
+  CHECK_EQ(ftp_path_scope("ur0:", 2), SC_MAINT);
+  CHECK_EQ(ftp_path_scope("ur0:tai", 2), SC_MAINT);
+  CHECK_EQ(ftp_path_scope("ux0:tai", 2), SC_MAINT);
+  CHECK_EQ(ftp_path_scope("uma0:", 2), SC_CONTROL);
+  CHECK_EQ(ftp_path_scope("ux0:data/vwagent/auth", 2), SC_DENY);
+
+  /* FTP login: USER and a failed PASS drop what an earlier login granted */
+  AuthStore f;
+  auth_init(&f);
+  CHECK_EQ(auth_add(&f, "ci", SC_ALL, sec, ""), 0);
+  CHECK_EQ(auth_set_anon(&f, SC_OBSERVE), 0);
+  const char *fsn = "0123456789abcdef0123456789abcdef", *fcn = "1111222233334444";
+  char pass[200];
+  snprintf(msg, sizeof(msg), "vwa1|ftp|%s|%s|ci", fsn, fcn);
+  hmac_hex(sec, 32, msg, strlen(msg), mac);
+  snprintf(pass, sizeof(pass), "vwa1:%s:%s", fcn, mac);
+  uint32_t fs = 0x55; int fa = 7;
+  ftp_login_reset(&f, &fs, &fa); CHECK_EQ(fs, SC_OBSERVE); CHECK_EQ(fa, 0);
+  CHECK_EQ(ftp_login(&f, "ci", fsn, pass, &fs, &fa, proof), FTP_LOGIN_KEY); CHECK_EQ(fs, SC_ALL); CHECK_EQ(fa, 1);
+  ftp_login_reset(&f, &fs, &fa); CHECK_EQ(fs, SC_OBSERVE); CHECK_EQ(fa, 0);         /* USER again */
+  CHECK_EQ(ftp_login(&f, "ci", fsn, pass, &fs, &fa, proof), FTP_LOGIN_KEY);
+  CHECK_EQ(ftp_login(&f, "ci", "", pass, &fs, &fa, proof), FTP_LOGIN_FAIL);           /* no challenge */
+  CHECK_EQ(fs, SC_OBSERVE); CHECK_EQ(fa, 0);
+  CHECK_EQ(ftp_login(&f, "ci", fsn, pass, &fs, &fa, proof), FTP_LOGIN_KEY);
+  CHECK_EQ(ftp_login(&f, "ci", fsn, "vwa1:1111222233334444:00", &fs, &fa, proof), FTP_LOGIN_FAIL);
+  CHECK_EQ(fs, SC_OBSERVE); CHECK_EQ(fa, 0);                                          /* failed PASS */
+  CHECK_EQ(ftp_login(&f, "ci", fsn, "vwa1:garbage", &fs, &fa, proof), FTP_LOGIN_FAIL); CHECK_EQ(fs, SC_OBSERVE);
+  CHECK_EQ(ftp_login(&f, "ci", fsn, "anything", &fs, &fa, proof), FTP_LOGIN_ANON); CHECK_EQ(fs, SC_OBSERVE);
+  CHECK_EQ(auth_set_anon(&f, 0), 0);
+  CHECK_EQ(ftp_login(&f, "ci", fsn, pass, &fs, &fa, proof), FTP_LOGIN_KEY);
+  CHECK_EQ(ftp_login(&f, "nope", fsn, pass, &fs, &fa, proof), FTP_LOGIN_FAIL);        /* unknown id */
+  CHECK_EQ(fs, 0); CHECK_EQ(fa, 0);
+  CHECK_EQ(ftp_login(&f, "x", fsn, "guest", &fs, &fa, proof), FTP_LOGIN_ANON_REFUSED); CHECK_EQ(fs, 0);
+  /* an unknown id is a plain failure (it costs a dummy HMAC, which never matches) */
+  uint32_t fail0 = f.failed;
+  uint8_t zero[32] = {0};
+  snprintf(msg, sizeof(msg), "vwa1|ftp|%s|%s|ghost", fsn, fcn);
+  hmac_hex(zero, 32, msg, strlen(msg), mac);
+  CHECK_EQ(auth_verify(&f, "ghost", "ftp", fsn, fcn, mac, &got, proof), -1);
+  CHECK_EQ(f.failed, fail0 + 1);
+
+  /* serialised store changes */
+  auth_init(&live); auth_init(&scratch);
+  CHECK_EQ(auth_add(&live, "m", SC_ALL, sec, ""), 0);
+  pthread_t th[4];
+  for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, changer, (void *)(intptr_t)i);
+  for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+  CHECK_EQ(commits, 16);
+  CHECK_EQ(auth_count(&live, 0), 1 + 4 * 2);            /* m + (3 added - 1 revoked) per thread: nothing lost */
+  CHECK_EQ(auth_count(&live, SC_MAINT), 1);
+  char lst[2048]; auth_list(&live, lst, sizeof(lst));
+  CHECK(strstr(lst, "\"t3k2\"") && !strstr(lst, "\"t0k0\""));
+  for (size_t i = 0; i < sizeof(change_text); i++) if (change_text[i]) { CHECK(0); break; }   /* secrets wiped */
+  /* a refused change commits nothing */
+  CHECK_EQ(auth_change(&live, &scratch, change_text, sizeof(change_text), do_rev, "ghost", commit_live), -1);
+  CHECK_EQ(commits, 16);
   DONE();
 }

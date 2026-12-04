@@ -634,7 +634,11 @@ Off by default ("legacy": every client has every scope, as 0.3.0). It covers bot
 **Scopes:** `observe` (state, captures, FTP reads), `control` (input, launch/close, reboot, FTP writes
 outside system paths), `maint` (update, access changes, FTP writes to `ur0:`, `ux0:tai`,
 `ux0:data/vwagent`, `os0:`, `vs0:` and other system devices). The credential store
-`ux0:data/vwagent/auth/` can never be read or written over FTP, whatever the scope.
+`ux0:data/vwagent/auth/` and the stores a reset moved aside (`ux0:data/vwagent/auth.reset<N>/`) can never
+be read or written over FTP, whatever the scope. Renaming or removing (`RNFR`/`RNTO` source and
+destination, `DELE`, `RMD`, `SITE PUBLISH`) needs the strongest scope of anything protected below the path,
+and is refused for every ancestor of the credential store (`ux0:data`, `ux0:data/vwagent`, `ux0:`), so a
+protected tree cannot be moved out of the policy's reach.
 
 **Enrolment and migration** (deliberate, never automatic):
 
@@ -651,14 +655,18 @@ unauthenticated sessions lack maint. `authmode legacy` goes back.
 **Credential storage:** console: `ux0:data/vwagent/auth/keys.txt` (written as `.new`, read back, renamed),
 holding the secrets in hex. Host: `VWA_KEY=ID:HEX`, or the file `VWA_KEY_FILE` / `host/.vwa_key` (git
 ignores it). A store that exists but cannot be parsed makes the agent **fail closed** (no scopes) until
-recovered.
+recovered. "No store" means legacy only when `ux0:data/vwagent` exists and can be read; if it cannot (memory
+card missing, `ux0:` not mounted), a store may exist unseen, so the agent fails closed to **observe-only**
+(`authmode` reports `store: no-card-observe`) until the card is back and the console restarted.
 
 **Login:** command port: `hello` gives a fresh nonce; `auth ID CNONCE HMAC` with
 `HMAC = HMAC-SHA256(secret, "vwa1|cmd|<nonce>|<cnonce>|<ID>")`; the reply's `proof` is
 `HMAC-SHA256(secret, "vwa1-proof|cmd|...")`, which `vwa.py` checks (the console proves it has the key).
 One try per challenge, 300 ms delay after a failure. FTP: `USER <ID>` answers `331 vwa1 <nonce>`; `PASS
 vwa1:<cnonce>:<hmac>` with context `ftp`; `230 ... proof <hex>`. Any other USER/PASS gets the
-unauthenticated scopes (`530` when those are none).
+unauthenticated scopes (`530` when those are none). `USER` and a failed `PASS` drop the session back to
+the unauthenticated scopes: an earlier login is never kept. An unknown key id costs the same HMAC as a
+known one.
 
 **Recovery** needs physical access: L + R + Triangle at start, or the file `ux0:data/vwagent/auth_reset`
 (see [Safety](#safety)).
@@ -855,7 +863,7 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 | `OPTS`, `TYPE`, `MODE`, `STRU`, `NOOP`, `ALLO` | `200 OK`, ignored. Transfers are always binary. |
 | `PWD`, `XPWD` | Current directory. |
 | `CWD`, `XCWD`, `CDUP` | Changes directory if it can be opened. |
-| `PASV` | Passive mode. Reports the IP address of the control connection and a port chosen by the system. The data socket waits 20 s for the client. |
+| `PASV` | Passive mode. Reports the IP address of the control connection and a port chosen by the system. The data socket waits 20 s for the client. Only the control connection's peer address may connect; any other is dropped (`425 No data connection`). |
 | `EPSV` | `500 Use PASV` |
 | `PORT`, `EPRT` | `502`: active mode is not supported. |
 | `LIST [-options] [path]` | `perms 1 vita vita size Mon dd hh:mm name` lines (no year). Options starting with `-` are skipped. At `/`, lists the devices that can be opened (`ux0:`, `ur0:`, `uma0:`, `imc0:`, `xmc0:`, `grw0:`, `gro0:`, `os0:`, `pd0:`, `sa0:`, `tm0:`, `ud0:`, `vd0:`, `vs0:`, `uw0:`, `host0:`, `sd0:`). |
@@ -870,7 +878,7 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 | `SITE OWN token` | Present the ownership token for maintenance writes. |
 | `SIZE`, `MDTM` | File size; modification time as `YYYYMMDDhhmmss`. |
 | `DELE`, `MKD`/`XMKD`, `RMD`/`XRMD` | Delete file, create / remove directory. Errors include the Vita error code, for example `550 Cannot create directory (0x80010011)` if it exists. |
-| `RNFR`, `RNTO` | Rename (`sceIoRename`). |
+| `RNFR`, `RNTO` | Rename (`sceIoRename`). Both paths need the rename scope (see [Access control](#access-control)). |
 | `QUIT` | Closes the session. |
 | anything else | `502 Command not implemented` (no `ABOR`, `STAT`, `HELP`, `MLSD`, ...). |
 

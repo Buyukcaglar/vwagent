@@ -4,6 +4,7 @@
 
 void auth_init(AuthStore *a) {
   vwa_mutex_init(&a->m, "vwa_auth");
+  vwa_mutex_init(&a->cm, "vwa_authc");
   a->anon = SC_ALL;
   memset(a->k, 0, sizeof(a->k));
   a->gen = 0;
@@ -209,15 +210,16 @@ int auth_verify(AuthStore *a, const char *id, const char *ctx, const char *snonc
     goto out_unlocked;
   vwa_lock(&a->m);
   int i = find_key(a, id);
-  if (i >= 0) {
-    mac_of(a->k[i].secret, "vwa1", ctx, snonce, cnonce, id, want);
-    if (ct_equal(want, got, 32)) {
-      ok = 1;
-      *scopes = a->k[i].scopes;
-      uint8_t proof[32];
-      mac_of(a->k[i].secret, "vwa1-proof", ctx, snonce, cnonce, id, proof);
-      hex_encode(proof, 32, proof_hex);
-    }
+  /* an unknown id costs the same HMAC as a known one: the reply time does not tell which ids exist */
+  static const uint8_t dummy[AUTH_SECRET];
+  mac_of(i >= 0 ? a->k[i].secret : dummy, "vwa1", ctx, snonce, cnonce, id, want);
+  int eq = ct_equal(want, got, 32);
+  if (i >= 0 && eq) {
+    ok = 1;
+    *scopes = a->k[i].scopes;
+    uint8_t proof[32];
+    mac_of(a->k[i].secret, "vwa1-proof", ctx, snonce, cnonce, id, proof);
+    hex_encode(proof, 32, proof_hex);
   }
   if (ok) a->ok++; else a->failed++;
   vwa_unlock(&a->m);
@@ -268,6 +270,15 @@ static int under(const char *p, const char *pre) {
   return p[n] == 0 || p[n] == '/' || pre[n - 1] == ':';
 }
 
+/* the credential store and the copies "auth_reset" leaves (auth.reset<N>): never reachable over FTP */
+#define AUTH_STORE_PATH "ux0:data/vwagent/auth"
+static int denied(const char *p) {
+  return under(p, AUTH_STORE_PATH) || !strncmp(p, AUTH_STORE_PATH ".", sizeof(AUTH_STORE_PATH ".") - 1);
+}
+
+static const char *const MAINT[] = {"ur0:", "ux0:tai", "ux0:data/vwagent", "os0:", "vs0:", "sa0:", "pd0:", "tm0:",
+                                    "ud0:", "vd0:", "gro0:", "grw0:", "host0:", "sd0:", NULL};
+
 uint32_t ftp_path_scope(const char *vita_path, int write) {
   char p[600];
   if (strlen(vita_path) >= sizeof(p)) return SC_DENY;
@@ -276,11 +287,63 @@ uint32_t ftp_path_scope(const char *vita_path, int write) {
   for (const char *q = p; *q; q++)
     if (*q == '.' && (q == p || q[-1] == '/' || q[-1] == ':') && (q[1] == 0 || q[1] == '/' || (q[1] == '.' && (q[2] == 0 || q[2] == '/'))))
       return SC_DENY;
-  if (under(p, "ux0:data/vwagent/auth")) return SC_DENY;
+  if (!*p || denied(p)) return SC_DENY;
   if (!write) return SC_OBSERVE;
-  static const char *const MAINT[] = {"ur0:", "ux0:tai", "ux0:data/vwagent", "os0:", "vs0:", "sa0:", "pd0:", "tm0:",
-                                      "ud0:", "vd0:", "gro0:", "grw0:", "host0:", "sd0:", NULL};
+  uint32_t need = SC_CONTROL;
   for (int i = 0; MAINT[i]; i++)
-    if (under(p, MAINT[i])) return SC_MAINT;
-  return SC_CONTROL;
+    if (under(p, MAINT[i])) need = SC_MAINT;
+  if (write == 2) {
+    /* rename / remove: the whole tree under p moves or goes, so p needs the strongest scope of anything
+     * protected inside it ("ux0:data" -> "ux0:d2" would otherwise move the store out of the policy's reach) */
+    if (under(AUTH_STORE_PATH, p)) return SC_DENY;
+    for (int i = 0; MAINT[i]; i++)
+      if (under(MAINT[i], p)) need = SC_MAINT;
+  }
+  return need;
+}
+
+/* ---- serialised store changes ---- */
+int auth_change(AuthStore *a, AuthStore *scratch, char *text, int cap, int (*fn)(AuthStore *, const void *),
+                const void *arg, int (*commit)(const char *, int)) {
+  vwa_lock(&a->cm);
+  int n = auth_format(a, text, cap), r = -1;
+  if (n > 0 && auth_parse(scratch, text, n) == 0 && (r = fn(scratch, arg)) == 0) {
+    n = auth_format(scratch, text, cap);
+    r = n > 0 ? commit(text, n) : -1;
+  }
+  memset(text, 0, (size_t)cap);
+  memset(scratch->k, 0, sizeof(scratch->k));
+  vwa_unlock(&a->cm);
+  return r;
+}
+
+/* ---- FTP login ---- */
+void ftp_login_reset(AuthStore *a, uint32_t *scopes, int *authed) {
+  *scopes = auth_anon(a);
+  *authed = 0;
+}
+
+int ftp_login(AuthStore *a, const char *user, const char *snonce, const char *pass, uint32_t *scopes, int *authed,
+              char *proof_hex) {
+  if (!strncmp(pass, "vwa1:", 5)) {
+    char cn[72], mac[72];
+    const char *c = pass + 5, *m = strchr(c, ':');
+    uint32_t sc = 0;
+    int ok = m && m - c > 0 && m - c < (int)sizeof(cn) && strlen(m + 1) < sizeof(mac) && snonce[0];
+    if (ok) {
+      memcpy(cn, c, (size_t)(m - c));
+      cn[m - c] = 0;
+      memcpy(mac, m + 1, strlen(m + 1) + 1);
+      ok = auth_verify(a, user, "ftp", snonce, cn, mac, &sc, proof_hex) == 0;
+    }
+    if (!ok) {   /* a failed login never keeps what an earlier login granted */
+      ftp_login_reset(a, scopes, authed);
+      return FTP_LOGIN_FAIL;
+    }
+    *scopes = sc;
+    *authed = 1;
+    return FTP_LOGIN_KEY;
+  }
+  ftp_login_reset(a, scopes, authed);
+  return *scopes ? FTP_LOGIN_ANON : FTP_LOGIN_ANON_REFUSED;
 }

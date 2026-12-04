@@ -4,7 +4,8 @@
   python vwa.py [--host <vita-ip>] <command> [args]
 
   ping | state | screenshot [out.png] | launch TITLEID [keep] | close [TITLEID]
-  press BUTTONS [ms] | hold BUTTONS ms | release | keepawake 0|1|2
+  press BUTTONS [ms] | hold BUTTONS ms | release | keepawake [1 | 0 force]
+  screen on|off | screen-hold SECONDS   (screen-on lease; leases from all clients only extend)
   touch X Y [ms] | swipe X0 Y0 X1 Y1 [ms] [hold] | unlock     (screen pixels 960x544)
   reboot [--no-wait] | wait-up [seconds] | disable | enable | log-tail [n]
   ls PATH | get REMOTE [LOCAL] | put LOCAL REMOTE | rm PATH | mkdir PATH
@@ -14,7 +15,7 @@ Buttons: cross circle square triangle up down left right l r start select ps (jo
 Remote paths use the VitaShell FTP style: /ux0:/data/file.
 """
 import struct
-import ftplib, io, json, os, socket, struct, sys, time, zlib
+import contextlib, ftplib, io, json, os, socket, struct, sys, threading, time, zlib
 
 def _default_host():
     """The Vita's address: $VWA_HOST, else the first line of host/.vwa_host (not in git)."""
@@ -151,7 +152,44 @@ class Agent:
         return self.raw("release")
 
     def keepawake(self, mode=None):
+        """Read (or set) the base power mode: 1 = no auto-suspend (default, every boot), 0 = normal power
+        management (needs mode "0 force"; the console then suspends and leaves the network).
+        Do not save and restore it around a test: to keep the screen on, use screen_on_lease()."""
         return int(self.raw("keepawake" + ("" if mode is None else f" {mode}")))
+
+    def screen_hold(self, seconds):
+        """Keep the screen on for at least `seconds` (max 3600) and turn it on now. Leases from all clients
+        only ever extend; nobody cancels another's. Returns the seconds left on the lease."""
+        r = self.raw(f"screen hold {int(seconds)}")
+        try:
+            return int(r)
+        except ValueError:      # agent before 0.3.0: took it as "screen on" (OK 0x<ret>); no lease there
+            return 0
+
+    @contextlib.contextmanager
+    def screen_on_lease(self, seconds=90, renew=30):
+        """Keep the screen on while the block runs (SceShell does not launch apps with the screen off).
+        A background thread renews a short lease on its own connection, so the screen turns off again
+        within `seconds` after the block ends, or after this process dies."""
+        self.screen_hold(seconds)
+        stop = threading.Event()
+
+        def renewer():
+            b = Agent(self.host, self.timeout)
+            while not stop.wait(renew):
+                try:
+                    b.screen_hold(seconds)
+                except (OSError, AgentError):
+                    pass
+                b.close_conn()          # do not hold one of the agent's few session slots
+
+        t = threading.Thread(target=renewer, name="vwa-screen-lease", daemon=True)
+        t.start()
+        try:
+            yield self
+        finally:
+            stop.set()
+            t.join(timeout=self.timeout + 1)
 
     def log(self, text):
         return self.raw(f"log {text}")
@@ -381,7 +419,11 @@ def main(argv):
     elif cmd == "release":
         print(a.release())
     elif cmd == "keepawake":
-        print(a.keepawake(int(args[0]) if args else None))
+        print(a.keepawake(" ".join(args) if args else None))
+    elif cmd == "screen":
+        print(a.raw("screen " + " ".join(args)))
+    elif cmd == "screen-hold":
+        print(a.screen_hold(int(args[0]) if args else 0))
     elif cmd == "reboot":
         r = a.reboot(wait="--no-wait" not in args)
         print("rebooting" if r is None else f"back after {r + BOOT_QUIET_S:.0f} s")

@@ -17,7 +17,7 @@
 #include <psp2/net/net.h>
 #include <psp2/power.h>
 
-#define MAX_SESSIONS 3
+#define MAX_SESSIONS 6   /* several host sessions share the console; each costs a 24 KiB stack in SceShell */
 static volatile int sessions;
 
 static const struct { const char *name; unsigned int bit; } BUTTONS[] = {
@@ -67,9 +67,9 @@ static void cmd_state(int s) {
   unsigned long long up = now_us() / 1000;
   n += snprintf(j + n, sizeof(j) - n, "{\"version\":\"%s\",\"kernel\":%d,\"uptime_ms\":%llu,", VWA_VERSION_STR,
                 agent_kernel_ok() ? vwaKApiVersion() : 0, up);
-  n += snprintf(j + n, sizeof(j) - n, "\"battery\":%d,\"charging\":%d,\"battery_temp\":%d,\"keepawake\":%d,",
+  n += snprintf(j + n, sizeof(j) - n, "\"battery\":%d,\"charging\":%d,\"battery_temp\":%d,\"keepawake\":%d,\"screen_hold_s\":%d,",
                 scePowerGetBatteryLifePercent(), scePowerIsBatteryCharging() ? 1 : 0, scePowerGetBatteryTemp(),
-                agent_keepawake());
+                agent_keepawake(), agent_screen_hold_left());
   VwaFbInfo fi;
   char tid[32];
   if (fb_info(&fi) >= 0) {
@@ -220,7 +220,7 @@ static int session(SceSize args, void *argp) {
   if (in) {
     memset(in, 0, sizeof(*in));
     in->s = s;
-    sock_timeout(s, 3600);
+    sock_timeout(s, 900);   /* idle sessions free their slot; host clients reconnect on their own */
     int one = 1;
     sceNetSetsockopt(s, SCE_NET_IPPROTO_TCP, SCE_NET_TCP_NODELAY, &one, sizeof(one));
     char line[512];
@@ -242,8 +242,14 @@ static int session(SceSize args, void *argp) {
       else if (!strcmp(line, "press")) cmd_press(s, arg, 0);
       else if (!strcmp(line, "hold")) cmd_press(s, arg, 1);
       else if (!strcmp(line, "screen")) {
-        int r = !strcmp(arg, "off") ? scePowerRequestDisplayOff() : scePowerRequestDisplayOn();
-        send_fmt(s, r < 0 ? "ERR 0x%08x\n" : "OK 0x%08x\n", r);
+        if (!strncmp(arg, "hold", 4)) {
+          const char *a = arg + 4;
+          while (*a == ' ') a++;
+          send_fmt(s, "OK %d\n", *a ? agent_screen_hold((int)parse_u64(a, NULL)) : agent_screen_hold_left());
+        } else {
+          int r = !strcmp(arg, "off") ? scePowerRequestDisplayOff() : scePowerRequestDisplayOn();
+          send_fmt(s, r < 0 ? "ERR 0x%08x\n" : "OK 0x%08x\n", r);
+        }
       }
       else if (!strcmp(line, "touch")) cmd_touch(s, arg, 0);
       else if (!strcmp(line, "swipe")) cmd_touch(s, arg, 1);
@@ -252,8 +258,12 @@ static int session(SceSize args, void *argp) {
         send_fmt(s, "OK released\n");
       }
       else if (!strcmp(line, "keepawake")) {
-        if (*arg) agent_set_keepawake((int)parse_u64(arg, NULL));
-        send_fmt(s, "OK %d\n", agent_keepawake());
+        const char *rest = arg;
+        int mode = *arg ? (int)parse_u64(arg, &rest) : -1;
+        while (rest && *rest == ' ') rest++;
+        if (*arg && agent_set_keepawake(mode, rest && !strncmp(rest, "force", 5)) < 0)
+          send_fmt(s, "ERR keepawake 0 needs 'force' (the console would suspend and leave the network)\n");
+        else send_fmt(s, "OK %d\n", agent_keepawake());
       }
       else if (!strcmp(line, "reboot")) {
         alog("reboot requested");
@@ -306,7 +316,7 @@ static int session(SceSize args, void *argp) {
                  r, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], (int)t[11], t[12], t[13], t[14]);
       }
       else if (!strcmp(line, "help"))
-        send_fmt(s, "OK ping state diag touchdiag touchrec screenshot launch close uri press hold release touch swipe screen keepawake reboot disable enable log quit\n");
+        send_fmt(s, "OK ping state diag touchdiag touchrec screenshot launch close uri press hold release touch swipe screen[ on|off|hold S] keepawake[ 1|0 force] reboot disable enable log quit\n");
       else if (!strcmp(line, "quit")) { send_fmt(s, "OK bye\n"); break; }
       else send_fmt(s, "ERR unknown command '%s'\n", line);
     }

@@ -2,7 +2,7 @@
 #ifndef VWAGENT_H
 #define VWAGENT_H
 
-#define VWA_VERSION_STR "0.2.9"
+#define VWA_VERSION_STR "0.3.0"
 #define VWA_KERNEL_API  6
 
 typedef struct VwaFbInfo {

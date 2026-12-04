@@ -16,7 +16,7 @@ It was written to run performance tests on a Vita unattended: a test script rebo
 the lock screen, launches an app, presses buttons, waits for files to appear, takes screenshots and pulls
 results, all from the PC. It drove the VitaShell VPK install benchmarks of the VitaWorks project.
 
-Current version: **0.2.9** (kernel API 6), see `common/vwagent.h`.
+Current version: **0.3.0** (kernel API 6), see `common/vwagent.h`.
 
 ## Contents
 
@@ -29,6 +29,7 @@ Current version: **0.2.9** (kernel API 6), see `common/vwagent.h`.
 - [Host tools: vwa.py](#host-tools-vwapy)
 - [FTP server (port 1338)](#ftp-server-port-1338)
 - [Files on the Vita](#files-on-the-vita)
+- [Power policy](#power-policy)
 - [Notes and pitfalls](#notes-and-pitfalls)
 - [License](#license)
 
@@ -94,7 +95,7 @@ vwagent has two binaries built from one source tree:
 | `vwa_main` | `module_start` | Waits 3 s, opens the log, runs the dormancy checks, increments the start counter, checks the kernel API version, starts the other threads, initialises networking, then after 60 s resets the start counter and exits. |
 | `vwa_awake` | first, before networking | Keep-awake loop: every 4 s calls `sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND)` (mode 1 and 2) and `sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF)` (mode 2). |
 | `vwa_ftp` | after `net_start()` | FTP listener on port 1338; one `vwa_ftp_s` thread per session, at most 4 sessions. |
-| `vwa_cmd` | after `net_start()` | Command listener on port 1339; one `vwa_cmd_s` thread per session, at most 3 sessions. |
+| `vwa_cmd` | after `net_start()` | Command listener on port 1339; one `vwa_cmd_s` thread per session, at most 6 sessions. |
 
 Both listeners bind to all interfaces. If `accept` fails (for example when Wi-Fi drops) the listener is
 closed and re-created after 1 s; if binding fails it is retried every 2 s.
@@ -265,7 +266,7 @@ one reply line:
 
 Command names are case-sensitive (lower case). Arguments are separated by spaces. Lines longer than
 1023 bytes are dropped; a command line is cut at 511 bytes. A session can stay idle for up to one hour
-(socket timeout 3600 s). At most 3 sessions run at once; a 4th connection gets `ERR too many sessions`.
+(socket timeout 900 s; `vwa.py` reconnects on its own). At most 6 sessions run at once; a 7th connection gets `ERR too many sessions`.
 Commands in one session run one after the other; `press`, `touch` and `swipe` reply only when the input
 is finished.
 
@@ -288,7 +289,8 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. |
 | `swipe` | `X0 Y0 X1 Y1 [ms] [hold] [pre] [back]` | `OK front (X0,Y0)->(X1,Y1) <pre>+<ms>+<hold>ms hooks=0x<hooks>` | Finger rests `pre` ms (default 150, max 5000) on the start point, moves to the end point over `ms` (default 300, max 10000), stays `hold` ms (default 50, max 60000), lifts. See the timing note below. |
 | `screen` | `on` \| `off` | `OK 0x<ret>` | `off`: `scePowerRequestDisplayOff`. Anything else (or nothing): `scePowerRequestDisplayOn`. Error: `ERR 0x<code>`. |
-| `keepawake` | `[0\|1\|2]` | `OK <mode>` | 0 = normal power management, 1 = no auto-suspend (default), 2 = no auto-suspend and the screen stays on. Without an argument, returns the current mode. The mode is saved in `ux0:data/vwagent/keepawake` and used from the next boot. Values outside 0..2 are ignored. |
+| `screen hold` | `[SECONDS]` | `OK <seconds left>` | Screen-on lease: turns the screen on and keeps it on for at least SECONDS (max 3600). Leases only extend: the screen stays on until the latest one expires, and no client can end another's. While a lease runs, every command extends it to at least 120 s from then. Without SECONDS, returns the seconds left. See [Power policy](#power-policy). |
+| `keepawake` | `[1 \| 0 force \| 2]` | `OK <mode>` | Base power mode. 1 = no auto-suspend, the screen still turns off (default, at every boot). `0 force` = normal power management until the next boot: the console then suspends and leaves the network. `0` without `force`: `ERR`. `2` (0.2.x clients) takes a 600 s screen lease and leaves the mode at 1. Without an argument, returns the mode. Nothing is saved. |
 | `reboot` | | `OK rebooting` | Cold reset (`scePowerRequestColdReset`) 0.5 s after the reply. |
 | `disable` | | `OK disabled from the next boot (servers keep running until then)` | Creates `ux0:data/vwagent/disabled`. |
 | `enable` | | `OK enabled` | Removes `ux0:data/vwagent/disabled`. |
@@ -329,6 +331,7 @@ Example (formatted):
   "charging": 1,
   "battery_temp": 2950,
   "keepawake": 1,
+  "screen_hold_s": 0,
   "foreground": "main",
   "fb": {"pid": 65581, "w": 960, "h": 544, "pitch": 960, "format": 0, "vblank": 10802},
   "apps": [{"titleid": "VITASHELL", "pid": 65803, "appid": 1}],
@@ -343,7 +346,8 @@ Example (formatted):
 | `kernel` | kernel API version, 0 if the kernel module is missing or does not match |
 | `uptime_ms` | milliseconds since boot |
 | `battery`, `charging`, `battery_temp` | `scePowerGetBatteryLifePercent`, `scePowerIsBatteryCharging` (0/1), `scePowerGetBatteryTemp` (raw value) |
-| `keepawake` | current keep-awake mode |
+| `keepawake` | base power mode (1 or 0) |
+| `screen_hold_s` | seconds left on the screen-on lease, 0 if none |
 | `foreground` | owner of the framebuffer on screen: `main` for SceShell (LiveArea, lock screen), a title ID, or `pid:0x<pid>` if no name is known. `null` without the kernel module. |
 | `fb` | framebuffer on screen: owner pid, width, height, pitch, pixel format, vblank count. `null` without the kernel module. |
 | `apps` | running apps (`sceAppMgrGetRunningAppIdListForShell`, at most 16): title ID, pid, app id |
@@ -413,7 +417,9 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | `swipe X0 Y0 X1 Y1 [ms] [hold]` | swipes (front panel) |
 | `locked` | prints `True` if the lock screen is showing (see `lock_screen_showing`) |
 | `unlock` | wakes the display and peels the lock screen if it is showing; prints `True` if it unlocked, `False` if it was not locked |
-| `keepawake [0\|1\|2]` | sets or prints the keep-awake mode |
+| `keepawake [1 \| 0 force]` | sets or prints the base power mode |
+| `screen on\|off` | wakes or blanks the display |
+| `screen-hold SECONDS` | takes or extends a screen-on lease; prints the seconds left |
 | `reboot [--no-wait]` | reboots; without `--no-wait` waits until the agent answers again and prints how long it took |
 | `wait-up [seconds]` | waits until the agent answers `ping` (default 180 s) |
 | `disable` / `enable` | as the server commands |
@@ -484,7 +490,9 @@ The `Agent` keeps one command connection open and opens a new FTP connection for
 | `screenshot_png(path)` | info dict | Saves a PNG (alpha forced to 255). Warns if the pixel format is not 0. |
 | `lock_screen_showing()` | bool | True if `foreground` is `main`, the screen is 960 wide, and the pixels listed in `host/lockscreen_sig.json` (the lock screen's peel corner, independent of the wallpaper) match within an average difference of 20. |
 | `unlock()` | bool | Sends `screen on`, waits 1.5 s; if the lock screen is showing, swipes from (915,130) to (700,475) over 300 ms (the path of a recorded real peel) and polls for up to 5 s. True if unlocked, False if it was not locked; raises `AgentError` if it is still locked. |
-| `keepawake(mode=None)` | int | Sets (0, 1, 2) or reads the mode. |
+| `keepawake(mode=None)` | int | Reads or sets the base power mode (`1`, or `"0 force"`). Do not save and restore it around a test. |
+| `screen_hold(seconds)` | int | `screen hold`: turns the screen on and keeps it on for at least `seconds`. Returns the seconds left. |
+| `screen_on_lease(seconds=90, renew=30)` | context manager | Keeps the screen on while the block runs: takes a lease, and a background thread renews it every `renew` s on a short-lived connection of its own. The screen turns off again within `seconds` after the block ends or the process dies. Also renews across a `reboot()`. |
 | `log(text)` | str | `log`. |
 | `touchrec(action)` | int or list | `"start"` / `"stop"` return the entry count; `"get"` returns decoded entries (`now`, `n`, `injecting`, `ts`, `first`, `newest`, each sample with `ts`, `status`, `num`, `reports` and `raw` hex). |
 | `reboot(wait=True, timeout=180)` | seconds or None | Sends `reboot`. With `wait`, sleeps 75 s (`BOOT_QUIET_S`) without contacting the console, then `wait_up(timeout)`. |
@@ -554,7 +562,21 @@ Quirks:
 | `ux0:data/vwagent/log.txt` | agent log; each line is stamped with seconds since boot (`[  183.402] ...`). Rotated to `log.old.txt` at 512 KiB. |
 | `ux0:data/vwagent/disabled` | if present, the plugin stays dormant |
 | `ux0:data/vwagent/starts` | count of starts that did not reach 60 s |
-| `ux0:data/vwagent/keepawake` | keep-awake mode used at boot (default 1) |
+| `ux0:data/vwagent/keepawake` | 0.2.x only: the saved keep-awake mode. 0.3.0 deletes it at boot. |
+
+## Power policy
+
+The console is shared by several clients at once, so the agent has no global "screen on" switch.
+
+- **Base mode 1** (every boot): the agent cancels the auto-suspend timer every 2 s. The screen dims and
+  turns off as usual, but the console stays awake and on the network.
+- **Screen-on leases** (`screen hold SECONDS`, `Agent.screen_on_lease()`): the screen stays on while any
+  lease runs. Use one around anything that launches apps or takes screenshots, because SceShell does not
+  launch apps and the framebuffer does not update while the screen is off.
+- **Do not save and restore the mode around a test.** 0.2.x clients read the mode, set 2 and later put
+  the read value back. With sessions interleaving, the console was left at 2 (screen never off) or at 0
+  (the console suspended and dropped off the network until someone woke it by hand). In 0.3.0, reading
+  the mode returns 1 and `keepawake 2` is a 600 s lease, so such old clients are harmless.
 
 ## Notes and pitfalls
 

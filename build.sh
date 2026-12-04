@@ -7,7 +7,8 @@ SRC=$(cd "$(dirname "$0")" && pwd)
 B=${BUILD_DIR:-$HOME/vw/build/vwagent}
 COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo none)
 DIRTY=0
-if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no 2>/dev/null)" ]; then DIRTY=1; fi
+# dirty = tracked content differs from the commit (line-ending-only differences of a Windows checkout do not count)
+git -C "$SRC" diff HEAD --ignore-cr-at-eol --quiet 2>/dev/null || DIRTY=1
 BUILD_ID=${VWA_BUILD_ID:-$COMMIT$([ $DIRTY = 1 ] && echo -dirty)}
 BUILD_ID=${BUILD_ID:0:31}
 rm -rf "$B"; mkdir -p "$B/kernel" "$B/loader" "$B/plugin" "$SRC/out"

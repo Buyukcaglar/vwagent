@@ -205,7 +205,7 @@ class Installer:
             path, data, warn = effective_config(self.read)
             st["config"] = {"effective": path, "kernel_line": config_has(data, "*KERNEL", KLINE),
                             "main_line": config_has(data, "*main", ULINE), "warnings": warn}
-        except (InstallError, ftplib.all_errors, OSError) as e:
+        except (InstallError, OSError, *ftplib.all_errors) as e:
             st["config"] = str(e)
         rec, recs = self.read_record()
         st["record"] = None if rec is None else vwaldr.fmt(rec).decode().strip()

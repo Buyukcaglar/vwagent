@@ -1142,7 +1142,7 @@ class Job:
             except OutcomeUnknown as e:
                 self._event(i, "unknown", error=str(e))
                 raise JobError(f"step {i} ({s['op']}): {e}") from e
-            except (AgentError, OSError, ftplib.all_errors) as e:
+            except (AgentError, OSError, *ftplib.all_errors) as e:
                 self._event(i, "failed", error=f"{type(e).__name__}: {e}")
                 raise JobError(f"step {i} ({s['op']}): {e}") from e
             self._event(i, "done", result=res)
@@ -1315,6 +1315,6 @@ if __name__ == "__main__":
     except OutcomeUnknown as e:
         print(f"outcome unknown: {e}", file=sys.stderr)
         sys.exit(3)
-    except (AgentError, TimeoutError, OSError, ftplib.all_errors) as e:
+    except (AgentError, TimeoutError, OSError, *ftplib.all_errors) as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)

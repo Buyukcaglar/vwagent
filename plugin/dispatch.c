@@ -61,6 +61,14 @@ int sess_send_raw(Sess *s, const void *buf, int len) {
   return s->send(s, buf, len);
 }
 
+uint64_t sess_principal(const Sess *s) {
+  char b[48];
+  int n = snprintf(b, sizeof(b), "%s|%u", s->authed ? s->key_id : "", (unsigned)s->scopes);
+  if (n < 0) n = 0;
+  if (n > (int)sizeof(b) - 1) n = (int)sizeof(b) - 1;
+  return fnv1a64(b, (size_t)n);
+}
+
 int sess_need_scope(Sess *s, uint32_t scope) {
   if ((s->scopes & scope) == scope) return 1;
   char need[40];
@@ -119,7 +127,7 @@ int dispatch_line(Sess *s, DispatchCtx *d, char *line, cmd_fn const *fns) {
   int record = has_id && (sp->flags & F_MUT) && !(sp->flags & (F_BINARY | F_NOREC));
   if (record) {
     char stored[RT_REPLY];
-    int r = rt_begin(d->rt, nonce, seq, fnv1a64(body, strlen(body)), stored, sizeof(stored));
+    int r = rt_begin(d->rt, nonce, seq, fnv1a64(body, strlen(body)), sess_principal(s), stored, sizeof(stored));
     switch (r) {
       case RT_REPLAY: sess_reply(s, "%s", stored); return 0;
       case RT_IN_PROGRESS: sess_reply(s, "ERR E_IN_PROGRESS request %s.%u is still running", nonce, (unsigned)seq); return 0;
@@ -127,6 +135,7 @@ int dispatch_line(Sess *s, DispatchCtx *d, char *line, cmd_fn const *fns) {
       case RT_EVICTED: sess_reply(s, "ERR E_EVICTED request %s.%u is no longer known: outcome unknown", nonce, (unsigned)seq); return 0;
       case RT_UNKNOWN_CLIENT: sess_reply(s, "ERR E_UNKNOWN_CLIENT %s is not known (agent restarted?): outcome of earlier attempts unknown", nonce); return 0;
       case RT_FULL: sess_reply(s, "ERR E_BUSY too many requests running"); return 0;
+      case RT_OTHER: sess_reply(s, "ERR E_ID_OTHER request %s.%u belongs to another key or scope set", nonce, (unsigned)seq); return 0;
     }
   }
   /* the handler may modify arg in place; body is not used after this point */

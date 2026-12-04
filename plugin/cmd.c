@@ -231,9 +231,9 @@ static void h_stats(Sess *s, char *arg) {
   jb_add(&j, "\"log\":{\"written\":%u,\"deferred\":%u,\"dropped\":%u,\"file_writes\":%u,\"buffered\":%u},",
          ls.lines_written, ls.lines_deferred, ls.lines_dropped, ls.file_writes, ls.buffered_bytes);
   jb_add(&j, "\"ids\":{\"executed\":%u,\"replayed\":%u,\"in_progress\":%u,\"reuse\":%u,\"evicted\":%u,\"unknown_client\":%u,"
-            "\"full\":%u,\"dropped\":%u},",
+            "\"full\":%u,\"dropped\":%u,\"other\":%u},",
          g_rt.executed, g_rt.replayed, g_rt.in_progress, g_rt.reused, g_rt.evicted, g_rt.unknown_client, g_rt.full,
-         g_rt.entries_dropped);
+         g_rt.entries_dropped, g_rt.other);
   jb_add(&j, "\"owner\":{\"acquired\":%u,\"renewed\":%u,\"released\":%u,\"expired\":%u,\"broken\":%u,\"refused\":%u},",
          g_own.acquired, g_own.renewed, g_own.released, g_own.expired, g_own.broken, g_own.refused);
   jb_add(&j, "\"auth\":{\"ok\":%u,\"failed\":%u},\"lease\":{\"extends\":%u,\"activity\":%u}}", g_auth.ok, g_auth.failed,
@@ -458,7 +458,7 @@ static void h_req(Sess *s, char *arg) {
   char nonce[RT_NONCE], rep[RT_REPLY];
   uint32_t seq;
   if (rt_parse_id(arg, nonce, &seq) < 0) { sess_reply(s, "ERR usage: req NONCE.SEQ"); return; }
-  int st = rt_status(&g_rt, nonce, seq, rep, sizeof(rep));
+  int st = rt_status(&g_rt, nonce, seq, sess_principal(s), rep, sizeof(rep));
   char b[480];
   JBuf j;
   jb_init(&j, b, sizeof(b));

@@ -568,8 +568,13 @@ blindly can then run it twice (0.3.0's `vwa.py` did that). 0.4.0 fixes this with
   remembered: `E_EVICTED` (outcome unknown, nothing run). A nonce the agent does not know with `seq` > 1:
   `E_UNKNOWN_CLIENT` (the agent restarted; nothing run). Read-only commands and binary replies are never
   stored; `pair` replies (they carry a secret) are never stored.
-- `req <nonce>.<seq>` reports `done` (with the reply), `running`, `never-seen`, `evicted` or
-  `unknown-client`, without running anything.
+- A stored request belongs to its principal: the authenticated key id (or anonymous) together with the
+  scopes held. Another principal using the same id gets `E_ID_OTHER` (nothing run, nothing shown): a stored
+  reply can carry the requester's data (the token of `own acquire`), and the sub-command scope checks
+  (`update commit`, `own break`, ...) ran for the requester's scopes.
+- `req <nonce>.<seq>` reports `done` (with the reply), `running`, `never-seen`, `evicted`,
+  `unknown-client` or, for another principal's request, `other-principal` (no reply), without running
+  anything.
 
 What this does **not** give: exactly-once beyond the retention window or across a reboot. A request whose
 entry and nonce were both evicted (64 newer mutations and 16 newer clients) and that is retried with

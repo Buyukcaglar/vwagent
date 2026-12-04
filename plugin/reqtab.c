@@ -9,7 +9,7 @@ void rt_init(ReqTab *t) {
   memset(&t->e, 0, sizeof(t->e));
   t->tick = 0;
   t->executed = t->replayed = t->in_progress = t->reused = t->evicted = t->unknown_client = t->full = 0;
-  t->entries_dropped = t->clients_dropped = 0;
+  t->entries_dropped = t->clients_dropped = t->other = 0;
 }
 
 static int nonce_char(char c) {
@@ -55,12 +55,13 @@ static void copy_reply(char *dst, int cap, const char *src) {
   dst[n] = 0;
 }
 
-int rt_begin(ReqTab *t, const char *nonce, uint32_t seq, uint64_t hash, char *reply, int cap) {
+int rt_begin(ReqTab *t, const char *nonce, uint32_t seq, uint64_t hash, uint64_t who, char *reply, int cap) {
   vwa_lock(&t->m);
   uint32_t now = ++t->tick;
   int r, i = find_entry(t, nonce, seq);
   if (i >= 0) {
-    if (t->e[i].hash != hash) { r = RT_REUSE; t->reused++; }
+    if (t->e[i].who != who) { r = RT_OTHER; t->other++; }
+    else if (t->e[i].hash != hash) { r = RT_REUSE; t->reused++; }
     else if (t->e[i].state == E_RUNNING) { r = RT_IN_PROGRESS; t->in_progress++; }
     else { r = RT_REPLAY; t->replayed++; t->e[i].used = now; copy_reply(reply, cap, t->e[i].reply); }
     goto out;
@@ -91,6 +92,7 @@ int rt_begin(ReqTab *t, const char *nonce, uint32_t seq, uint64_t hash, char *re
   copy_reply(t->e[slot].nonce, RT_NONCE, nonce);
   t->e[slot].seq = seq;
   t->e[slot].hash = hash;
+  t->e[slot].who = who;
   t->e[slot].state = E_RUNNING;
   t->e[slot].used = now;
   t->e[slot].reply[0] = 0;
@@ -114,11 +116,11 @@ void rt_finish(ReqTab *t, const char *nonce, uint32_t seq, const char *reply) {
   vwa_unlock(&t->m);
 }
 
-int rt_status(ReqTab *t, const char *nonce, uint32_t seq, char *reply, int cap) {
+int rt_status(ReqTab *t, const char *nonce, uint32_t seq, uint64_t who, char *reply, int cap) {
   vwa_lock(&t->m);
   int r, i = find_entry(t, nonce, seq);
   if (i >= 0) {
-    r = t->e[i].state == E_RUNNING ? RT_S_RUNNING : RT_S_DONE;
+    r = t->e[i].who != who ? RT_S_OTHER : t->e[i].state == E_RUNNING ? RT_S_RUNNING : RT_S_DONE;
     if (r == RT_S_DONE) copy_reply(reply, cap, t->e[i].reply);
   } else {
     int c = find_client(t, nonce);
@@ -136,6 +138,7 @@ const char *rt_status_str(int s) {
     case RT_S_NEVER: return "never-seen";
     case RT_S_EVICTED: return "evicted";
     case RT_S_UNKNOWN_CLIENT: return "unknown-client";
+    case RT_S_OTHER: return "other-principal";
   }
   return "?";
 }

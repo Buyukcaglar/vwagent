@@ -61,6 +61,11 @@ int sess_send_raw(Sess *s, const void *buf, int len);   /* payload bytes after a
 int sess_need_scope(Sess *s, uint32_t scope);
 int sess_need_global(Sess *s, DispatchCtx *d);
 
+/* The principal a recorded request belongs to: the authenticated key id (or "anonymous") and the scopes
+ * held. Only the same principal gets a stored reply back (replay, "req"): it carries the requester's data
+ * (an "own acquire" token) and passed sub-command scope checks made for the requester's scopes. */
+uint64_t sess_principal(const Sess *s);
+
 /* Handles one received line (without its delimiter). Returns 0, or -1 once the session should close. */
 int dispatch_line(Sess *s, DispatchCtx *d, char *line, cmd_fn const *fns);
 /* For framing errors from line_read. */

@@ -82,6 +82,32 @@ int main(void) {
   run(&a, "@n9.5 press cross"); CHECK(!strncmp(last_line(), "ERR E_UNKNOWN_CLIENT", 20)); CHECK_EQ(calls[CMD_PRESS], 2);
   run(&a, "press cross"); run(&a, "press cross"); CHECK_EQ(calls[CMD_PRESS], 4);   /* no id: 0.3.0 semantics */
   run(&a, "@n1.7 pair k1 all"); run(&a, "@n1.7 pair k1 all"); CHECK_EQ(calls[CMD_PAIR], 2);   /* secrets never replayed */
+  /* replays belong to the principal (key id + scopes): an "own acquire" reply carries the token, and
+   * sub-command scope checks (update commit: maint) ran for the requester only */
+  Sess k1, k1b, k2, an, ob;
+  sess(&k1, SC_OBSERVE | SC_CONTROL); k1.authed = 1; strcpy(k1.key_id, "k1");
+  sess(&k1b, SC_OBSERVE | SC_CONTROL); k1b.authed = 1; strcpy(k1b.key_id, "k1");   /* same key, new connection */
+  sess(&k2, SC_OBSERVE | SC_CONTROL); k2.authed = 1; strcpy(k2.key_id, "k2");
+  sess(&an, SC_OBSERVE | SC_CONTROL);                                                 /* anonymous, same scopes */
+  sess(&ob, SC_OBSERVE);
+  char pinfo[RT_REPLY];
+  int own0 = calls[CMD_OWN];
+  run(&k1, "@p1.1 own acquire ci"); CHECK_EQ(calls[CMD_OWN], own0 + 1);
+  char first[64]; strcpy(first, last_line());
+  run(&k1b, "@p1.1 own acquire ci"); CHECK_STR(last_line(), first); CHECK_EQ(calls[CMD_OWN], own0 + 1);   /* replayed */
+  run(&k2, "@p1.1 own acquire ci"); CHECK(!strncmp(last_line(), "ERR E_ID_OTHER", 14));
+  run(&an, "@p1.1 own acquire ci"); CHECK(!strncmp(last_line(), "ERR E_ID_OTHER", 14));
+  run(&ob, "@p1.1 own acquire ci"); CHECK(!strncmp(last_line(), "ERR E_ID_OTHER", 14));
+  CHECK_EQ(calls[CMD_OWN], own0 + 1);
+  CHECK_EQ(rt_status(&rt, "p1", 1, sess_principal(&ob), pinfo, sizeof(pinfo)), RT_S_OTHER);
+  CHECK_EQ(rt_status(&rt, "p1", 1, sess_principal(&k1b), pinfo, sizeof(pinfo)), RT_S_DONE); CHECK_STR(pinfo, first);
+  Sess mt; sess(&mt, SC_ALL); mt.authed = 1; strcpy(mt.key_id, "k1");
+  int up0 = calls[CMD_UPDATE];
+  run(&mt, "@p2.1 update commit"); CHECK_EQ(calls[CMD_UPDATE], up0 + 1);
+  run(&ob, "@p2.1 update commit"); CHECK(!strncmp(last_line(), "ERR E_ID_OTHER", 14));   /* same id, observe only */
+  run(&k1, "@p2.1 update commit"); CHECK(!strncmp(last_line(), "ERR E_ID_OTHER", 14));   /* same key, fewer scopes */
+  CHECK_EQ(calls[CMD_UPDATE], up0 + 1);
+  CHECK(sess_principal(&k1) == sess_principal(&k1b)); CHECK(sess_principal(&k1) != sess_principal(&an));
   /* a handler that forgets to reply still produces exactly one line */
   cmd_fn saved = FNS[CMD_LOG]; FNS[CMD_LOG] = h_silent;
   run(&a, "log x"); CHECK(!strncmp(last_line(), "ERR E_INTERNAL", 14));
@@ -93,7 +119,7 @@ int main(void) {
   int before = calls[CMD_PRESS];
   run(&a, "press cross"); CHECK(!strncmp(last_line(), "ERR E_OWNED {\"held\":true,\"holder\":\"runner-b\"", 44));
   run(&a, "@n1.6 reboot"); CHECK_EQ(calls[CMD_REBOOT], 0);
-  CHECK_EQ(rt_status(&rt, "n1", 6, info, sizeof(info)), RT_S_NEVER);   /* refused requests are not recorded */
+  CHECK_EQ(rt_status(&rt, "n1", 6, sess_principal(&a), info, sizeof(info)), RT_S_NEVER);   /* refused requests are not recorded */
   run(&a, "state"); run(&a, "screen hold 60"); CHECK_EQ(calls[CMD_STATE], 4); CHECK_EQ(calls[CMD_SCREEN], 1);
   run(&b, "press cross"); CHECK_EQ(calls[CMD_PRESS], before + 1);
   now_val += 61000000ULL;                                              /* ownership lapses */

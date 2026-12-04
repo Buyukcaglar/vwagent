@@ -2,8 +2,21 @@
 #ifndef VWAGENT_H
 #define VWAGENT_H
 
-#define VWA_VERSION_STR "0.3.0"
-#define VWA_KERNEL_API  6
+#define VWA_VERSION_STR "0.4.0"
+#define VWA_KERNEL_API  7
+#ifndef VWA_BUILD_ID
+#define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
+#endif
+
+/* Firmware the fw-specific parts (touch driver callback) were validated on: 3.74 only. */
+#define VWA_FW_VALIDATED(fw) (((fw) >> 16) == 0x0374)
+
+/* Kernel error codes (negative, outside the SCE facility ranges the plugin passes through). */
+#define VWA_KERR_NOFB        ((int)0x80F70001)   /* no framebuffer on the primary head */
+#define VWA_KERR_GEOMETRY    ((int)0x80F70002)   /* width/height/pitch/request out of range */
+#define VWA_KERR_CHANGED     ((int)0x80F70003)   /* VWA_FB_EXPECT: owner/geometry differs from the expectation */
+#define VWA_KERR_UNVALIDATED ((int)0x80F70004)   /* fw-specific feature on an unvalidated firmware */
+#define VWA_KERR_ARGS        ((int)0x80F70005)
 
 typedef struct VwaFbInfo {
   unsigned int size;     /* sizeof(VwaFbInfo), set by the caller */
@@ -11,7 +24,34 @@ typedef struct VwaFbInfo {
   unsigned int width, height, pitch, pixelformat;
   unsigned int vblankcount;
   unsigned int head;
+  unsigned int base;     /* (API 7) user address of the buffer: changes when the owner flips buffers */
 } VwaFbInfo;
+
+/* (API 7) region read with an owner/geometry expectation, see vwaKFbReadEx */
+typedef struct VwaFbReq {
+  unsigned int size;     /* sizeof(VwaFbReq) */
+  unsigned int y0, rows; /* rows [y0, y0+rows) */
+  unsigned int x0, cols; /* columns [x0, x0+cols); cols 0 = the whole row */
+  unsigned int flags;    /* VWA_FB_EXPECT */
+  int expect_pid;
+  unsigned int expect_w, expect_h, expect_pitch, expect_fmt;
+} VwaFbReq;
+#define VWA_FB_EXPECT 1
+
+/* (API 7) identity of the kernel module and the platform it runs on */
+typedef struct VwaKInfo {
+  unsigned int size;
+  unsigned int api;
+  char version[16];
+  char build[32];
+  unsigned int fw;              /* ksceKernelGetSystemSwVersion().version, 0 if unknown */
+  unsigned int fw_validated;    /* VWA_FW_VALIDATED(fw) */
+  unsigned int scetouch_nid;    /* module NID of SceTouch (evidence for touch validation), 0 if unknown */
+  int touch_cb;                 /* driver callback: 0 not tried yet, 1 registered, <0 error */
+  unsigned int touch_gen;       /* generation of the current gesture, 0 none */
+  unsigned int touch_sweeps;    /* gestures expired by vwaKTouchSweep */
+  unsigned int touch_cb_expired;/* gestures expired inside the driver callback */
+} VwaKInfo;
 
 /* Syscalls exported by vwagent.skprx (library vwagent_user). All return <0 on error. */
 int vwaKApiVersion(void);
@@ -22,6 +62,12 @@ int vwaKFbInfo(VwaFbInfo *info);
 int vwaKFbRead(unsigned int y0_rows, unsigned int expect_width, void *dst, unsigned int dst_size);
 /* (syscalls get only 4 register arguments: y0 is the low 16 bits of y0_rows, rows the high 16) */
 #define VWA_Y0_ROWS(y0, rows) (((y0) & 0xFFFF) | ((rows) << 16))
+/* (API 7) Copy the region of req (cols*4 bytes per row, tightly packed) into dst. With VWA_FB_EXPECT the
+ * read fails with VWA_KERR_CHANGED, copying nothing, unless the framebuffer on screen has the expected owner
+ * pid, width, height, pitch and format. `used` (may be NULL) receives the framebuffer that was read
+ * (including base and vblankcount, which tell whether the owner flipped buffers between two reads).
+ * Returns the bytes written; a short count never happens (the request is rejected instead). */
+int vwaKFbReadEx(const VwaFbReq *req, void *dst, unsigned int dst_size, VwaFbInfo *used);
 /* Hold `buttons` (SCE_CTRL_* mask) for every process reading the pad, for `ms` milliseconds.
  * buttons == 0 releases at once. Installs the SceCtrl hooks on first use. */
 int vwaKSetButtons(unsigned int buttons, unsigned int ms);
@@ -30,9 +76,17 @@ int vwaKSetButtons(unsigned int buttons, unsigned int ms);
 int vwaKCtrlStatus(unsigned int *out7);
 /* Synthetic touch on panel (port_hold & 0xFF: 0 front, 1 back): move from xy0 to xy1 (x | y << 16,
  * panel units, front is 1920x1088) over move_ms (low 16 bits of move_pre), after resting pre_ms
- * (move_pre >> 16) on xy0, stay hold_ms (port_hold >> 8), then lift.
- * port_hold == 0xFFFFFFFF lifts at once. Installs the SceTouch hooks on first use; returns their mask. */
+ * (move_pre >> 16) on xy0, stay hold_ms ((port_hold >> 8) & 0xFFFF), then lift.
+ * port_hold == 0xFFFFFFFF lifts at once. Bit 30 (VWA_TOUCH_ALLOW_UNVALIDATED) allows the driver
+ * callback on a firmware other than 3.74 (otherwise VWA_KERR_UNVALIDATED).
+ * Installs the SceTouch hooks on first use; returns their mask (>0), or <0. */
 int vwaKTouch(unsigned int port_hold, unsigned int xy0, unsigned int xy1, unsigned int move_pre);
+#define VWA_TOUCH_ALLOW_UNVALIDATED (1u << 30)
+/* (API 7) Expire the current gesture if it is over (64-bit clock; the driver callback also expires it on
+ * the 32-bit clock). Called every 2 s by the plugin so a gesture can never come back after the 32-bit
+ * microsecond clock wraps (~71 min), even if no touch sample was taken in between.
+ * Returns 1 if a gesture was expired, 0 otherwise. */
+int vwaKTouchSweep(void);
 /* Touch diagnostics, 15 words: hooks installed (bitmask), calls per hook [8], calls that returned
  * data (ret > 0), reports written at user level, last ret seen, driver callback registered (1/0),
  * driver callback calls, samples injected by the driver callback. */
@@ -44,5 +98,7 @@ int vwaKTouchRec(unsigned int arm);
 #define VWA_TOUCHREC_MAX   64
 /* Copies the entries to dst; returns how many. */
 int vwaKTouchRecGet(void *dst, unsigned int size);
+/* (API 7) Kernel module identity, firmware and touch state. */
+int vwaKInfo(VwaKInfo *out);
 
 #endif

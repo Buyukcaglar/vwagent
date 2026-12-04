@@ -1,13 +1,16 @@
 /*
  * vwagent.skprx: kernel half of the vwagent remote test agent.
  *
- * Boot-safe by design: module_start only initialises a mutex. Nothing is hooked until the SceShell
- * plugin asks for button injection; the screen capture only reads memory when asked.
+ * Boot-safe by design: module_start only initialises two mutexes. Nothing is hooked until the SceShell
+ * plugin asks for button or touch injection; the screen capture only reads memory when asked.
+ * With the A/B loader (loader/), this module is loaded by the loader from a slot directory.
  *
  * Syscalls (library vwagent_user, see common/vwagent.h):
- *   vwaKFbInfo / vwaKFbRead  - read the framebuffer that is on screen, whichever process owns it
+ *   vwaKFbInfo / vwaKFbRead / vwaKFbReadEx - read the framebuffer that is on screen, whichever process owns it
  *   vwaKSetButtons           - OR buttons into every SceCtrl read for a while (hooks SceCtrl's
  *                              user-facing read functions on first use)
+ *   vwaKTouch / vwaKTouchSweep - synthetic touch through the touch driver's Remote Play callback
+ *   vwaKInfo                 - identity, firmware, touch state
  */
 #include <psp2kern/kernel/modulemgr.h>
 #include <psp2kern/kernel/sysmem.h>
@@ -18,6 +21,7 @@
 #include <taihen.h>
 #include <stddef.h>
 #include "../common/vwagent.h"
+#include "../common/gesture.h"
 
 #define ENTER_SYSCALL(state) do { \
     asm volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(state)); \
@@ -30,6 +34,21 @@ static SceKernelFastMutex fb_mtx, ctrl_mtx;
 static unsigned char bounce[64 * 1024];
 /* last capture errors: [0] direct copy probe, [1] map, [2] row copy, [3] copy to caller */
 static int last_err[4];
+
+static uint32_t clock_low(void) { return ksceKernelGetSystemTimeLow(); }
+
+/* firmware, looked up on first use (not in module_start) */
+static unsigned int fw_version, fw_known;
+static unsigned int fw_get(void) {
+  if (!fw_known) {
+    SceKernelFwInfo fi;
+    __builtin_memset(&fi, 0, sizeof(fi));
+    fi.size = sizeof(fi);
+    if (ksceKernelGetSystemSwVersion(&fi) >= 0) fw_version = fi.version;
+    fw_known = 1;
+  }
+  return fw_version;
+}
 
 /* ---------------- framebuffer ---------------- */
 static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) {
@@ -45,6 +64,19 @@ static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) {
   return -1;
 }
 
+static void fill_info(VwaFbInfo *o, const SceDisplayFrameBufInfo *fi, int head) {
+  __builtin_memset(o, 0, sizeof(*o));
+  o->size = sizeof(*o);
+  o->pid = fi->pid;
+  o->width = fi->framebuf.width;
+  o->height = fi->framebuf.height;
+  o->pitch = fi->framebuf.pitch;
+  o->pixelformat = fi->framebuf.pixelformat;
+  o->vblankcount = fi->vblankcount;
+  o->head = head;
+  o->base = (unsigned int)fi->framebuf.base;
+}
+
 int vwaKApiVersion(void) { return VWA_KERNEL_API; }
 
 int vwaKFbInfo(VwaFbInfo *uinfo) {
@@ -53,18 +85,67 @@ int vwaKFbInfo(VwaFbInfo *uinfo) {
   SceDisplayFrameBufInfo fi;
   int head = 0, ret = get_fb(&fi, &head);
   if (ret == 0) {
-    VwaFbInfo o = {0};
-    o.size = sizeof(o);
-    o.pid = fi.pid;
-    o.width = fi.framebuf.width;
-    o.height = fi.framebuf.height;
-    o.pitch = fi.framebuf.pitch;
-    o.pixelformat = fi.framebuf.pixelformat;
-    o.vblankcount = fi.vblankcount;
-    o.head = head;
-    ret = ksceKernelCopyToUser(uinfo, &o, sizeof(o));
-  }
+    unsigned int usize = 0;
+    ret = ksceKernelCopyFromUser(&usize, uinfo, 4);
+    if (ret >= 0) {
+      VwaFbInfo o;
+      fill_info(&o, &fi, head);
+      /* API 6 callers pass the smaller struct: copy only what they asked for */
+      unsigned int n = usize && usize < sizeof(o) ? usize : sizeof(o);
+      ret = ksceKernelCopyToUser(uinfo, &o, n);
+    }
+  } else ret = VWA_KERR_NOFB;
   EXIT_SYSCALL(state);
+  return ret;
+}
+
+/* Region copy shared by vwaKFbRead and vwaKFbReadEx. Called with fb_mtx held. All bounds are checked before
+ * anything is copied; returns bytes or <0. */
+static int fb_copy(const SceDisplayFrameBufInfo *fi, unsigned int y0, unsigned int rows, unsigned int x0,
+                   unsigned int cols, void *dst, unsigned int dst_size) {
+  unsigned int w = fi->framebuf.width, h = fi->framebuf.height, pitch = fi->framebuf.pitch;
+  if (!w || !h || w > 4096 || h > 4096 || pitch < w || pitch > 4096) return VWA_KERR_GEOMETRY;
+  if (!cols) { x0 = 0; cols = w; }
+  if (x0 >= w || cols > w - x0 || y0 >= h || !rows || rows > h - y0) return VWA_KERR_GEOMETRY;
+  unsigned int row_bytes = cols * 4;
+  if (row_bytes > sizeof(bounce) || (unsigned long long)rows * row_bytes > dst_size) return VWA_KERR_GEOMETRY;
+  unsigned int per = sizeof(bounce) / row_bytes, done = 0;
+  const unsigned char *base = (const unsigned char *)fi->framebuf.base;
+  /* Fallback when a direct copy fails: map the strip of the owner's framebuffer into the kernel. */
+  SceUID map_uid = -1;
+  const unsigned char *mapped = NULL;
+  int ret;
+  if (fi->pid != KERNEL_PID_) {
+    unsigned char probe[4];
+    int r = ksceKernelCopyFromUserProc(fi->pid, probe, base + ((size_t)y0 * pitch + x0) * 4, 4);
+    if (r < 0) {
+      void *page = NULL;
+      SceSize ksize = 0;
+      SceUInt32 koff = 0;
+      map_uid = ksceKernelProcUserMap(fi->pid, "vwa_fbmap", 1 /* read */, base + (size_t)y0 * pitch * 4,
+                                      (size_t)rows * pitch * 4, &page, &ksize, &koff);
+      if (map_uid < 0) { last_err[0] = r; last_err[1] = map_uid; return map_uid; }
+      mapped = (const unsigned char *)page + koff;
+      last_err[0] = r; last_err[1] = 0;
+    }
+  }
+  while (done < rows) {
+    unsigned int n = rows - done < per ? rows - done : per;
+    for (unsigned int i = 0; i < n; i++) {
+      size_t off = ((size_t)(y0 + done + i) * pitch + x0) * 4;
+      int r = 0;
+      if (mapped) __builtin_memcpy(bounce + i * row_bytes, mapped + ((size_t)(done + i) * pitch + x0) * 4, row_bytes);
+      else if (fi->pid == KERNEL_PID_) __builtin_memcpy(bounce + i * row_bytes, base + off, row_bytes);
+      else r = ksceKernelCopyFromUserProc(fi->pid, bounce + i * row_bytes, base + off, row_bytes);
+      if (r < 0) { last_err[2] = r; ret = r; goto unmap; }
+    }
+    int r = ksceKernelCopyToUser((unsigned char *)dst + (size_t)done * row_bytes, bounce, n * row_bytes);
+    if (r < 0) { last_err[3] = r; ret = r; goto unmap; }
+    done += n;
+  }
+  ret = (int)(rows * row_bytes);
+unmap:
+  if (map_uid >= 0) ksceKernelFreeMemBlock(map_uid);
   return ret;
 }
 
@@ -76,57 +157,51 @@ int vwaKFbRead(unsigned int y0_rows, unsigned int expect_width, void *dst, unsig
   SceDisplayFrameBufInfo fi;
   int head;
   ksceKernelLockFastMutex(&fb_mtx);
-  if (get_fb(&fi, &head) < 0) { ret = -1; goto out; }
-  unsigned int w = fi.framebuf.width, h = fi.framebuf.height, pitch = fi.framebuf.pitch;
-  if (w != expect_width || w == 0 || w * 4 > sizeof(bounce) || pitch < w) { ret = -2; goto out; }
-  if (y0 >= h) { ret = 0; goto out; }
-  if (rows > h - y0) rows = h - y0;
-  unsigned int row_bytes = w * 4;
-  if (rows * row_bytes > dst_size) rows = dst_size / row_bytes;
-  unsigned int per = sizeof(bounce) / row_bytes, done = 0;
-  /* Fallback when a direct copy fails: map the strip of the owner's framebuffer into the kernel. */
-  SceUID map_uid = -1;
-  const unsigned char *mapped = NULL;
-  if (fi.pid != KERNEL_PID_) {
-    unsigned char probe[4];
-    int r = ksceKernelCopyFromUserProc(fi.pid, probe, (const unsigned char *)fi.framebuf.base + (size_t)y0 * pitch * 4, 4);
-    if (r < 0) {
-      void *page = NULL;
-      SceSize ksize = 0;
-      SceUInt32 koff = 0;
-      map_uid = ksceKernelProcUserMap(fi.pid, "vwa_fbmap", 1 /* read */,
-                                      (const unsigned char *)fi.framebuf.base + (size_t)y0 * pitch * 4,
-                                      (size_t)rows * pitch * 4, &page, &ksize, &koff);
-      if (map_uid < 0) { last_err[0] = r; last_err[1] = map_uid; ret = map_uid; goto out; }
-      mapped = (const unsigned char *)page + koff;
-      last_err[0] = r; last_err[1] = 0;
-    }
+  if (get_fb(&fi, &head) < 0) ret = VWA_KERR_NOFB;
+  else if (fi.framebuf.width != expect_width) ret = VWA_KERR_CHANGED;
+  else {
+    unsigned int h = fi.framebuf.height;
+    if (y0 < h && rows > h - y0) rows = h - y0;
+    if (expect_width && (unsigned long long)rows * expect_width * 4 > dst_size) rows = dst_size / (expect_width * 4);
+    ret = fb_copy(&fi, y0, rows, 0, 0, dst, dst_size);
   }
-  while (done < rows) {
-    unsigned int n = rows - done < per ? rows - done : per;
-    for (unsigned int i = 0; i < n; i++) {
-      const unsigned char *src = (const unsigned char *)fi.framebuf.base + (size_t)(y0 + done + i) * pitch * 4;
-      int r = 0;
-      if (mapped) __builtin_memcpy(bounce + i * row_bytes, mapped + (size_t)(done + i) * pitch * 4, row_bytes);
-      else if (fi.pid == KERNEL_PID_) __builtin_memcpy(bounce + i * row_bytes, src, row_bytes);
-      else r = ksceKernelCopyFromUserProc(fi.pid, bounce + i * row_bytes, src, row_bytes);
-      if (r < 0) { last_err[2] = r; ret = r; goto unmap; }
-    }
-    int r = ksceKernelCopyToUser((unsigned char *)dst + (size_t)done * row_bytes, bounce, n * row_bytes);
-    if (r < 0) { last_err[3] = r; ret = r; goto unmap; }
-    done += n;
-  }
-  ret = (int)(rows * row_bytes);
-unmap:
-  if (map_uid >= 0) ksceKernelFreeMemBlock(map_uid);
-out:
   ksceKernelUnlockFastMutex(&fb_mtx);
   EXIT_SYSCALL(state);
   return ret;
 }
 
-/* ---------------- button injection ---------------- */
-static volatile unsigned int inj_buttons, inj_until;
+int vwaKFbReadEx(const VwaFbReq *ureq, void *dst, unsigned int dst_size, VwaFbInfo *uused) {
+  unsigned int state;
+  ENTER_SYSCALL(state);
+  int ret;
+  VwaFbReq req;
+  SceDisplayFrameBufInfo fi;
+  int head = 0;
+  __builtin_memset(&req, 0, sizeof(req));
+  if (ksceKernelCopyFromUser(&req, ureq, sizeof(req)) < 0 || req.size != sizeof(req)) { ret = VWA_KERR_ARGS; goto out_nolock; }
+  ksceKernelLockFastMutex(&fb_mtx);
+  if (get_fb(&fi, &head) < 0) ret = VWA_KERR_NOFB;
+  else if ((req.flags & VWA_FB_EXPECT) &&
+           (fi.pid != req.expect_pid || fi.framebuf.width != req.expect_w || fi.framebuf.height != req.expect_h ||
+            fi.framebuf.pitch != req.expect_pitch || fi.framebuf.pixelformat != req.expect_fmt))
+    ret = VWA_KERR_CHANGED;
+  else ret = fb_copy(&fi, req.y0, req.rows, req.x0, req.cols, dst, dst_size);
+  if (uused && ret != VWA_KERR_NOFB) {
+    VwaFbInfo o;
+    fill_info(&o, &fi, head);
+    if (ksceKernelCopyToUser(uused, &o, sizeof(o)) < 0 && ret >= 0) ret = VWA_KERR_ARGS;
+  }
+  ksceKernelUnlockFastMutex(&fb_mtx);
+out_nolock:
+  EXIT_SYSCALL(state);
+  return ret;
+}
+
+/* ---------------- button injection ----------------
+ * Same publication scheme as the touch gesture (common/gesture.h): x0 holds the button mask, total_us the
+ * duration. A read past the end expires it (compare-and-swap on the generation), and vwaKTouchSweep expires
+ * it on the 64-bit clock, so a hold can never come back when the 32-bit clock wraps. */
+static VwaGestureState btn;
 
 typedef struct { unsigned int nid; int negative; } CtrlFn;
 static const CtrlFn CTRL_FNS[] = {
@@ -146,10 +221,18 @@ static tai_hook_ref_t ctrl_ref[N_CTRL];
 static SceUID ctrl_hook[N_CTRL];
 static int ctrl_installed, ctrl_ok;
 
+static unsigned int buttons_now(void) {
+  VwaGesture g;
+  if (!vg_snapshot(&btn, &g)) return 0;
+  uint32_t el = ksceKernelGetSystemTimeLow() - g.start_low;   /* clock after the snapshot */
+  if (el >= g.total_us) { vg_expire(&btn, g.gen, &btn.cb_expired); return 0; }
+  return (unsigned int)g.x0;
+}
+
 static int inject(int port, SceCtrlData *pad, int ret, int negative) {
-  unsigned int b = inj_buttons;
-  if (ret <= 0 || !b || (port != 0 && port != 1)) return ret;
-  if ((int)(ksceKernelGetSystemTimeLow() - inj_until) >= 0) { inj_buttons = 0; return ret; }
+  if (ret <= 0 || (port != 0 && port != 1) || !vg_active(&btn)) return ret;
+  unsigned int b = buttons_now();
+  if (!b) return ret;
   for (int i = 0; i < ret && i < 64; i++) {
     unsigned int *field = (unsigned int *)((char *)&pad[i] + offsetof(SceCtrlData, buttons)), v;
     if (ksceKernelCopyFromUser(&v, field, 4) < 0) break;
@@ -185,41 +268,51 @@ int vwaKSetButtons(unsigned int buttons, unsigned int ms) {
   ENTER_SYSCALL(state);
   ksceKernelLockFastMutex(&ctrl_mtx);
   install_ctrl_hooks();
-  inj_until = ksceKernelGetSystemTimeLow() + (ms > 60000 ? 60000 : ms) * 1000;
-  inj_buttons = buttons;
+  if (!buttons || !ms) vg_cancel(&btn);
+  else {
+    VwaGesture g;
+    __builtin_memset(&g, 0, sizeof(g));
+    g.x0 = (int32_t)buttons;
+    g.total_us = (ms > 60000 ? 60000 : ms) * 1000;
+    g.start_wide = (uint64_t)ksceKernelGetSystemTimeWide();
+    g.start_low = ksceKernelGetSystemTimeLow();
+    vg_publish(&btn, &g);
+  }
   int ret = ctrl_ok;
   ksceKernelUnlockFastMutex(&ctrl_mtx);
   EXIT_SYSCALL(state);
   return ret;
 }
 
-int vwaKCtrlStatus(unsigned int *out3) {
+int vwaKCtrlStatus(unsigned int *out7) {
   unsigned int state;
   ENTER_SYSCALL(state);
-  unsigned int o[7] = {(unsigned int)ctrl_ok, (unsigned int)N_CTRL, inj_buttons, (unsigned int)last_err[0],
+  VwaGesture g;
+  unsigned int injected = vg_snapshot(&btn, &g) ? (unsigned int)g.x0 : 0;
+  unsigned int o[7] = {(unsigned int)ctrl_ok, (unsigned int)N_CTRL, injected, (unsigned int)last_err[0],
                        (unsigned int)last_err[1], (unsigned int)last_err[2], (unsigned int)last_err[3]};
-  int ret = ksceKernelCopyToUser(out3, o, sizeof(o));
+  int ret = ksceKernelCopyToUser(out7, o, sizeof(o));
   EXIT_SYSCALL(state);
   return ret;
 }
 
 /* ---------------- touch injection ----------------
  * One synthetic finger on one panel: moves from (x0,y0) to (x1,y1) over move_ms, stays at the end
- * for hold_ms, then lifts (the real panel data shows again). Panel coordinates (front 1920x1088). */
+ * for hold_ms, then lifts (the real panel data shows again). Panel coordinates (front 1920x1088).
+ * The gesture lives in `gst` (common/gesture.h): published by vwaKTouch, read without waiting by the
+ * driver callback and the user-level hooks, expired by whichever reader sees it end first. */
 typedef struct {            /* user layout of SceTouchData (psp2/touch.h) */
   unsigned long long timeStamp;
   unsigned int status, reportNum;
   struct { unsigned char id, force; short x, y; unsigned char reserved[8]; unsigned short info; } report[8];
 } TouchData;
 
-static volatile int t_active, t_port;
-static volatile int t_x0, t_y0, t_x1, t_y1;
-static volatile unsigned int t_start, t_pre_us, t_move_us, t_total_us;
-static volatile unsigned char t_id;
+static VwaGestureState gst;
+static unsigned int t_id;          /* writer only */
 
 /* All take (port, SceTouchData *data, nBufs 1..64[, region]) and copy ret * 144 bytes to data:
- * verified in SceTouch's code (disassembly of the fw dump, device/results/dump/SceTouch_seg0.bin).
- * SceShell (lock screen, home screen) reads through the Region variants. */
+ * verified in SceTouch's code (disassembly of the fw 3.74 module). SceShell (lock screen, home screen)
+ * reads through the Region variants. */
 static const unsigned int TOUCH_NIDS[] = {
   0xFF082DF0, /* sceTouchPeek */          0x169A1D58, /* sceTouchRead */
   0x3AD3D0A1, /* sceTouchPeek2 */         0x39401BEA, /* sceTouchRead2 */
@@ -232,47 +325,29 @@ static int touch_installed, touch_ok;
 static volatile unsigned int t_calls[8], t_data, t_written, t_ts_seen, t_now_seen, t_fallback;
 static volatile int t_last_ret;
 
-/* Finger position at time el (us since the gesture started); 0 if the finger is not down then. */
-static int touch_pos(unsigned int el, int *x, int *y) {
-  if ((int)el < 0 || el >= t_total_us) return 0;
-  *x = t_x0; *y = t_y0;
-  if (el < t_pre_us) return 1;                /* resting on the start point (a real finger does) */
-  el -= t_pre_us;
-  *x = t_x1; *y = t_y1;
-  if (el < t_move_us) {
-    *x = t_x0 + (int)((long long)(t_x1 - t_x0) * el / t_move_us);
-    *y = t_y0 + (int)((long long)(t_y1 - t_y0) * el / t_move_us);
-  }
-  return 1;
-}
-
-/* The caller gets a history of samples (SceShell reads 16 per call, at ~30 Hz, so most samples are
- * ones it has seen before). Each sample is rewritten from its own timestamp: the finger appears at
- * the sample where the gesture starts and moves through later samples, as a real one would.
- * (0.2.1-0.2.3 wrote the current position into every sample: the whole history jumped at once, and
- * the lock screen's peel ignored it.) */
 /* ---- driver-level injection (preferred) ----
  * SceTouch's sampling loop calls the Remote Play ("ctrlp") callback for each panel, cb(0, front) then
  * cb(1, back), with the freshly built kernel sample (SceTouchData layout, panel units) before it is
- * stored and processed (fw 3.74 SceTouch, sub_179c). A finger written there is a real touch to the
- * whole system: the shell's activity / wake handling sees it too. The user-level rewrite below is
- * not enough for the lock screen, which ignores samples it was not woken by.
- * The callback cannot be unset (NULL is refused); it stays for the life of the module (= boot). */
+ * stored and processed (fw 3.74 SceTouch). A finger written there is a real touch to the whole system:
+ * the shell's activity / wake handling sees it too. The user-level rewrite below is not enough for the
+ * lock screen, which ignores samples it was not woken by.
+ * The callback cannot be unset (NULL is refused); it stays for the life of the module (= boot).
+ * It is the Remote Play slot: while it is ours, Remote Play's own touch forwarding is not supported. */
 #define NID_SCETOUCHFORDRIVER          0xA4A7DAFC
 #define NID_KSCETOUCHSETCTRLPCALLBACK  0x628D9324
 int module_get_export_func(SceUID pid, const char *modname, unsigned int libnid, unsigned int funcnid,
                            unsigned int *func);
-static volatile int ctrlp_ok;
+static volatile int ctrlp_ok;      /* 0 not tried, 1 registered, <0 error */
 static volatile unsigned int ctrlp_calls, ctrlp_written;
-static int touch_pos(unsigned int el, int *x, int *y);
 
 static void ctrlp_cb(int port, TouchData *d) {   /* runs in the touch driver: no waiting, no user memory */
   ctrlp_calls++;
-  if (!t_active || port != t_port || !d) return;
+  if (!d || !vg_active(&gst)) return;
+  VwaGesture g;
   int x, y;
-  if (!touch_pos(ksceKernelGetSystemTimeLow() - t_start, &x, &y)) return;
+  if (!vg_sample(&gst, port, clock_low, 0, &g, &x, &y, NULL)) return;
   d->reportNum = 1;
-  d->report[0].id = t_id;
+  d->report[0].id = (unsigned char)g.id;
   d->report[0].force = 0;
   d->report[0].x = x;
   d->report[0].y = y;
@@ -286,20 +361,26 @@ static void ctrlp_install(void) {
   int r = module_get_export_func(KERNEL_PID, "SceTouch", NID_SCETOUCHFORDRIVER, NID_KSCETOUCHSETCTRLPCALLBACK, &f);
   if (r >= 0 && f) {
     int (*set_cb)(void *) = (int (*)(void *))f;
-    ctrlp_ok = set_cb((void *)ctrlp_cb) >= 0;
-  }
+    r = set_cb((void *)ctrlp_cb);
+    ctrlp_ok = r >= 0 ? 1 : (r < 0 ? r : -1);
+  } else ctrlp_ok = r < 0 ? r : -1;
 }
 
 static int touch_inject_do(unsigned int port, TouchData *data, unsigned int nbufs, int ret) {
   t_last_ret = ret;
   if (ret > 0) t_data++;
-  if (ctrlp_ok) return ret;                       /* injected at the driver already */
-  if (ret <= 0 || !t_active || (int)port != t_port || !data) return ret;
-  unsigned int now = ksceKernelGetSystemTimeLow();
-  if (now - t_start >= t_total_us + 1000000) { t_active = 0; return ret; }   /* +1 s: history ages out */
+  if (ctrlp_ok == 1) return ret;                  /* injected at the driver already */
+  if (ret <= 0 || !data || !vg_active(&gst)) return ret;
+  VwaGesture g;
+  int x, y;
+  if (!vg_snapshot(&gst, &g)) return ret;
+  uint32_t now = ksceKernelGetSystemTimeLow();       /* after the snapshot, see vg_sample */
+  /* +1 s grace: the reader's sample history still holds the gesture for a while after it ends */
+  if (now - g.start_low >= g.total_us + 1000000) { vg_expire(&gst, g.gen, &gst.cb_expired); return ret; }
+  if (g.port != (int)port) return ret;
   struct { unsigned char id, force; short x, y; unsigned char reserved[8]; unsigned short info; } rep;
   __builtin_memset(&rep, 0, sizeof(rep));
-  rep.id = t_id;
+  rep.id = (unsigned char)g.id;
   rep.force = 0;                             /* the front panel reports 0 (recorded real touch) */
   unsigned int one = 1;
   int n = ret < (int)nbufs ? ret : (int)nbufs;
@@ -316,15 +397,9 @@ static int touch_inject_do(unsigned int port, TouchData *data, unsigned int nbuf
   t_ts_seen = newest;
   t_now_seen = now;
   for (int i = 0; i < n; i++) {
-    int x, y, down;
-    unsigned int age = newest - ts[i];
-    if (age > 2000000) {                     /* nonsense timestamp: the old way */
-      t_fallback++;
-      down = touch_pos(now - t_start, &x, &y);
-    } else {
-      down = touch_pos(now - age - t_start, &x, &y);
-    }
-    if (!down) continue;
+    int fb = 0;
+    if (!vg_history_pos(&g, now, newest - ts[i], &x, &y, &fb)) continue;
+    if (fb) t_fallback++;
     rep.x = x;
     rep.y = y;
     ksceKernelCopyToUser(&data[i].reportNum, &one, 4);
@@ -349,15 +424,15 @@ static void touch_record(unsigned int port, TouchData *data, unsigned int nbufs,
   if (!rec_armed || port != 0 || ret <= 0 || !data || rec_n >= REC_MAX) return;
   int n = ret < (int)nbufs ? ret : (int)nbufs;
   if (n > 64) n = 64;
-  unsigned int num = 0;
+  unsigned int num = 0, injecting = vg_active(&gst) ? 1 : 0;
   ksceKernelCopyFromUser(&num, &data[n - 1].reportNum, 4);
-  if (!num && !t_active) return;
+  if (!num && !injecting) return;
   int k = __atomic_fetch_add(&rec_n, 1, __ATOMIC_SEQ_CST);
   if (k >= REC_MAX) return;
   RecEnt *e = &rec[k];
   e->now = ksceKernelGetSystemTimeLow();
   e->n = n;
-  e->injecting = t_active;
+  e->injecting = injecting;
   for (int i = 0; i < 16; i++) {
     unsigned long long t = 0;
     if (i < n) ksceKernelCopyFromUser(&t, &data[i].timeStamp, 8);
@@ -410,6 +485,13 @@ int vwaKTouch(unsigned int port_hold, unsigned int xy0, unsigned int xy1, unsign
   unsigned int state;
   ENTER_SYSCALL(state);
   ksceKernelLockFastMutex(&ctrl_mtx);
+  int ret;
+  if (port_hold == 0xFFFFFFFF) {                 /* all ones: lift now */
+    vg_cancel(&gst);
+    ret = touch_ok;
+    goto out;
+  }
+  if (!VWA_FW_VALIDATED(fw_get()) && !(port_hold & VWA_TOUCH_ALLOW_UNVALIDATED)) { ret = VWA_KERR_UNVALIDATED; goto out; }
   if (!touch_installed) {
     touch_installed = 1;
     ctrlp_install();
@@ -419,29 +501,47 @@ int vwaKTouch(unsigned int port_hold, unsigned int xy0, unsigned int xy1, unsign
       if (h >= 0) touch_ok |= 1 << i;
     }
   }
-  unsigned int hold_ms = port_hold >> 8;
+  unsigned int port = port_hold & 0xFF;
+  unsigned int hold_ms = (port_hold >> 8) & 0x3FFFFF;
   unsigned int pre_ms = move_ms >> 16;
   move_ms &= 0xFFFF;
+  if (port > 1) { ret = VWA_KERR_ARGS; goto out; }
   if (move_ms > 10000) move_ms = 10000;
   if (pre_ms > 5000) pre_ms = 5000;
   if (hold_ms > 60000) hold_ms = 60000;
-  t_active = 0;
-  t_port = port_hold & 0xFF;
-  t_x0 = (short)(xy0 & 0xFFFF); t_y0 = (short)(xy0 >> 16);
-  t_x1 = (short)(xy1 & 0xFFFF); t_y1 = (short)(xy1 >> 16);
-  t_pre_us = pre_ms * 1000;
-  t_move_us = move_ms * 1000;
-  t_total_us = (pre_ms + move_ms + hold_ms) * 1000 + 1;
+  VwaGesture g;
+  __builtin_memset(&g, 0, sizeof(g));
+  g.port = (int32_t)port;
+  g.x0 = (short)(xy0 & 0xFFFF); g.y0 = (short)(xy0 >> 16);
+  g.x1 = (short)(xy1 & 0xFFFF); g.y1 = (short)(xy1 >> 16);
+  g.pre_us = pre_ms * 1000;
+  g.move_us = move_ms * 1000;
+  g.total_us = (pre_ms + move_ms + hold_ms) * 1000 + 1;
   t_id = t_id % 127 + 1;                      /* 1..127; the first gesture after boot gets 1 */
-  t_start = ksceKernelGetSystemTimeLow();
-  t_active = port_hold != 0xFFFFFFFF;   /* all ones: lift now */
+  g.id = t_id;
+  g.start_wide = (uint64_t)ksceKernelGetSystemTimeWide();
+  g.start_low = ksceKernelGetSystemTimeLow();
+  vg_publish(&gst, &g);
   /* a real touch reports user activity to the power manager (resets dimming / idle state);
    * without it SceShell's lock screen does not react to the gesture */
-  if (t_active) ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
-  int ret = touch_ok;
+  ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+  ret = touch_ok;
+out:
   ksceKernelUnlockFastMutex(&ctrl_mtx);
   EXIT_SYSCALL(state);
   return ret;
+}
+
+int vwaKTouchSweep(void) {
+  unsigned int state;
+  ENTER_SYSCALL(state);
+  ksceKernelLockFastMutex(&ctrl_mtx);   /* the writer's lock: nothing is published during the sweep */
+  uint64_t now = (uint64_t)ksceKernelGetSystemTimeWide();
+  int r = vg_sweep(&gst, now, 1000000);
+  r |= vg_sweep(&btn, now, 0) << 1;
+  ksceKernelUnlockFastMutex(&ctrl_mtx);
+  EXIT_SYSCALL(state);
+  return r;
 }
 
 int vwaKTouchStatus(unsigned int *out15) {
@@ -453,12 +553,37 @@ int vwaKTouchStatus(unsigned int *out15) {
   o[9] = t_data;
   o[10] = t_written;
   o[11] = (unsigned int)t_last_ret;
-  o[12] = (unsigned int)ctrlp_ok;
+  o[12] = ctrlp_ok == 1 ? 1 : 0;
   o[13] = ctrlp_calls;
   o[14] = ctrlp_written;
   int ret = ksceKernelCopyToUser(out15, o, sizeof(o));
   EXIT_SYSCALL(state);
   return ret;
+}
+
+int vwaKInfo(VwaKInfo *uout) {
+  unsigned int state;
+  ENTER_SYSCALL(state);
+  VwaKInfo o;
+  __builtin_memset(&o, 0, sizeof(o));
+  o.size = sizeof(o);
+  o.api = VWA_KERNEL_API;
+  const char *v = VWA_VERSION_STR, *b = VWA_BUILD_ID;
+  for (unsigned int i = 0; v[i] && i < sizeof(o.version) - 1; i++) o.version[i] = v[i];
+  for (unsigned int i = 0; b[i] && i < sizeof(o.build) - 1; i++) o.build[i] = b[i];
+  o.fw = fw_get();
+  o.fw_validated = VWA_FW_VALIDATED(o.fw) ? 1 : 0;
+  tai_module_info_t mi;
+  __builtin_memset(&mi, 0, sizeof(mi));
+  mi.size = sizeof(mi);
+  if (taiGetModuleInfoForKernel(KERNEL_PID, "SceTouch", &mi) >= 0) o.scetouch_nid = mi.module_nid;
+  o.touch_cb = ctrlp_ok;
+  o.touch_gen = vg_active(&gst);
+  o.touch_sweeps = gst.sweeps;
+  o.touch_cb_expired = gst.cb_expired;
+  int ret = ksceKernelCopyToUser(uout, &o, sizeof(o));
+  EXIT_SYSCALL(state);
+  return ret < 0 ? ret : 0;
 }
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
@@ -469,5 +594,5 @@ int module_start(SceSize args, void *argp) {
 }
 
 int module_stop(SceSize args, void *argp) {
-  return SCE_KERNEL_STOP_CANCEL;   /* the plugin imports our syscalls; stay until reboot */
+  return SCE_KERNEL_STOP_CANCEL;   /* the plugin imports our syscalls and the touch callback cannot be unset */
 }

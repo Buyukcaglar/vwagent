@@ -1,14 +1,44 @@
 #!/bin/bash
-# Build vwagent (run in WSL): out/vwagent.skprx + out/vwagent.suprx
+# Build vwagent (run in WSL): out/vwagent.skprx, out/vwagent.suprx, out/vwagent_ldr.skprx and
+# out/build-manifest.json (source commit, dirty state, toolchain, output sizes and hashes).
 set -e
 export VITASDK=${VITASDK:-$HOME/vitasdk}; export PATH=$VITASDK/bin:$PATH
 SRC=$(cd "$(dirname "$0")" && pwd)
 B=${BUILD_DIR:-$HOME/vw/build/vwagent}
-rm -rf "$B"; mkdir -p "$B/kernel" "$B/plugin" "$SRC/out"
-(cd "$B/kernel" && cmake "$SRC/kernel" > cmake.log && make 2>&1 | grep -E "error|warning|undefined" || true)
-test -f "$B/kernel/vwagent.skprx"
-STUB=$(dirname "$(find "$B/kernel" -name 'libvwagent_stub.a' | head -1)")
-(cd "$B/plugin" && cmake "$SRC/plugin" -DKERNEL_STUBS="$STUB" > cmake.log && make 2>&1 | grep -E "error|warning|undefined" || true)
-test -f "$B/plugin/vwagent.suprx"
-cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$SRC/out/"
-ls -la "$SRC/out"
+COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo none)
+DIRTY=0
+if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no 2>/dev/null)" ]; then DIRTY=1; fi
+BUILD_ID=${VWA_BUILD_ID:-$COMMIT$([ $DIRTY = 1 ] && echo -dirty)}
+BUILD_ID=${BUILD_ID:0:31}
+rm -rf "$B"; mkdir -p "$B/kernel" "$B/loader" "$B/plugin" "$SRC/out"
+build() {   # dir, extra cmake args...
+  local d=$1; shift
+  (cd "$B/$d" && cmake "$SRC/$d" -DVWA_BUILD_ID="$BUILD_ID" "$@" > cmake.log && make > make.log 2>&1) || {
+    grep -E "error|warning|undefined" "$B/$d/make.log" || tail -30 "$B/$d/make.log"; exit 1; }
+}
+build kernel
+build loader
+KSTUB=$(dirname "$(find "$B/kernel" -name 'libvwagent_stub_weak.a' | head -1)")
+LSTUB=$(dirname "$(find "$B/loader" -name 'libvwagent_ldr_stub_weak.a' | head -1)")
+build plugin -DKERNEL_STUBS="$KSTUB" -DLOADER_STUBS="$LSTUB"
+cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$SRC/out/"
+GCC=$(arm-vita-eabi-gcc --version | head -1)
+python3 - "$SRC/out" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" <<'PY'
+import hashlib, json, os, sys, time, zlib, re
+out, commit, dirty, bid, gcc, sdk = sys.argv[1:]
+hdr = open(os.path.join(out, '..', 'common', 'vwagent.h')).read()
+ver = re.search(r'#define VWA_VERSION_STR\s+"([^"]+)"', hdr).group(1)
+api = int(re.search(r'#define VWA_KERNEL_API\s+(\d+)', hdr).group(1))
+files = {}
+for n in ('vwagent.skprx', 'vwagent.suprx', 'vwagent_ldr.skprx'):
+    b = open(os.path.join(out, n), 'rb').read()
+    files[n] = {'size': len(b), 'sha256': hashlib.sha256(b).hexdigest(), 'crc32': '%08x' % (zlib.crc32(b) & 0xffffffff)}
+sdkv = ''
+try: sdkv = open(os.path.join(sdk, 'version_info.txt')).read().strip()
+except OSError: pass
+m = {'agent': 'vwagent', 'version': ver, 'kernel_api': api, 'build_id': bid, 'source_commit': commit,
+     'dirty': dirty == '1', 'built_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+     'toolchain': {'gcc': gcc, 'vitasdk': sdkv}, 'files': files}
+json.dump(m, open(os.path.join(out, 'build-manifest.json'), 'w'), indent=2)
+print(json.dumps(m, indent=2))
+PY

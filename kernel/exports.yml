@@ -19,3 +19,6 @@ vwagent:
         - vwaKTouchStatus
         - vwaKTouchRec
         - vwaKTouchRecGet
+        - vwaKFbReadEx
+        - vwaKTouchSweep
+        - vwaKInfo

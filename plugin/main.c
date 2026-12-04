@@ -8,73 +8,122 @@
  *   - Stays dormant (no servers) if:
  *       * L and R are held while the LiveArea comes up,
  *       * ux0:data/vwagent/disabled exists ("disable" command, or create it by hand),
- *       * 3 starts in a row did not stay up 60 s (counter ux0:data/vwagent/starts; delete it
- *         or set it to 0 to retry).
+ *       * 3 starts in a row did not become healthy (counter ux0:data/vwagent/starts; delete it
+ *         or set it to 0 to retry). Healthy = network initialised, both listeners up, all threads
+ *         started, and 60 s without a crash.
+ *   - Access-control recovery (README "Access control"): L + R + Triangle held at start, or a file
+ *     ux0:data/vwagent/auth_reset, moves the credential store aside: the agent starts in legacy mode
+ *     (open, as 0.3.0). Both need someone at the console.
+ *   - The kernel module and the A/B loader are linked weakly: without them the servers still start,
+ *     with screenshots and input off.
+ *   - module_stop refuses: the worker threads run for the life of SceShell and cannot be joined safely.
  */
 #include "util.h"
 #include "agent.h"
-#include "../common/vwagent.h"
+#include "../common/vwaldr.h"
 #include <psp2/ctrl.h>
+#include <psp2/io/fcntl.h>
+#include <psp2/io/stat.h>
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/kernel/rng.h>
 #include <psp2/power.h>
 
-/* Power policy (0.3.0). Several clients share the console, so there is no global "screen on" switch any
- * more (0.2.x clients read the mode, set 2 and restored what they had read; interleaved sessions left it
- * at 2 = screen never off, or 0 = the console suspends and drops off the network).
- *   - Base mode 1 (default, every boot): auto-suspend is cancelled, the screen still dims and turns off,
- *     the network stays up. Base mode 0 only with "keepawake 0 force", never saved: back to 1 at boot.
- *   - Screen-on leases ("screen hold SECONDS"): the screen stays on until the latest lease expires.
- *     Leases only extend, nobody can cancel another client's. Legacy "keepawake 2" takes a 600 s lease,
- *     and any command while a lease runs extends it to at least 120 s from then. */
-static volatile int keepawake_mode = 1;
-static volatile unsigned long long screen_until;   /* now_us() deadline of the screen-on lease, 0 = none */
-static volatile unsigned long long last_activity;
+Lease g_lease;
+Keepawake g_keep = {1};
+ReqTab g_rt;
+Owner g_own;
+AuthStore g_auth;
+Health g_health;
+Stats g_stats;
+VwaKInfo g_kinfo;
+char g_boot_id[17];
+int g_allow_unvalidated;
+int g_auth_state;
 static int kernel_ok;
 
-#define LEGACY_HOLD_S   600
-#define ACTIVITY_HOLD_S 120
-#define MAX_HOLD_S      3600
+int agent_kernel_ok(void) { return kernel_ok; }
+uint64_t agent_now(void) { return now_us(); }
 
 /* 0.2.1 called scePowerRequestDisplayOn() + a DEFAULT power tick here on every client command; the
- * console crashed twice in the first minute after boot with that build (SceShell starting PKGj on
- * its own, then a hard power-off). Waking the display is only done by "screen on" / "screen hold". */
-void agent_touch(void) {
-  unsigned long long t = now_us();
-  last_activity = t;
-  if (screen_until > t && screen_until < t + ACTIVITY_HOLD_S * 1000000ULL)
-    screen_until = t + ACTIVITY_HOLD_S * 1000000ULL;
-}
-int agent_keepawake(void) { return keepawake_mode; }
-int agent_set_keepawake(int mode, int force) {
-  if (mode == 2) { agent_screen_hold(LEGACY_HOLD_S); return 0; }
-  if (mode == 1) { if (keepawake_mode != 1) alog("keepawake -> 1"); keepawake_mode = 1; return 0; }
-  if (mode == 0 && force) { alog("keepawake -> 0 (forced, until reboot)"); keepawake_mode = 0; return 0; }
-  return -1;
-}
-int agent_screen_hold(int seconds) {
-  if (seconds < 0) seconds = 0;
-  if (seconds > MAX_HOLD_S) seconds = MAX_HOLD_S;
-  unsigned long long t = now_us(), until = t + (unsigned long long)seconds * 1000000ULL;
-  if (until > screen_until) screen_until = until;
-  if (seconds > 0) {
-    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
-    scePowerRequestDisplayOn();
-  }
-  return agent_screen_hold_left();
-}
-int agent_screen_hold_left(void) {
-  unsigned long long t = now_us(), u = screen_until;
-  return u > t ? (int)((u - t + 999999) / 1000000) : 0;
-}
-int agent_kernel_ok(void) { return kernel_ok; }
+ * console crashed twice in the first minute after boot with that build. Waking the display is only done
+ * by "screen on" / "screen hold". */
+void agent_touch(void) { lease_activity(&g_lease, now_us()); }
 
+int agent_random_hex(char *out, int nbytes) {
+  uint8_t b[32];
+  if (nbytes > (int)sizeof(b)) return -1;
+  if (sceKernelGetRandomNumber(b, nbytes) < 0) return -1;
+  hex_encode(b, nbytes, out);
+  memset(b, 0, sizeof(b));
+  return 0;
+}
+
+void stats_add(uint64_t *field, uint64_t v) {
+  vwa_lock(&g_stats.m);
+  *field += v;
+  vwa_unlock(&g_stats.m);
+}
+
+uint64_t thread_clocks(SceUID thid) {
+  SceKernelThreadInfo ti;
+  memset(&ti, 0, sizeof(ti));
+  ti.size = sizeof(ti);
+  if (thid < 0 || sceKernelGetThreadInfo(thid, &ti) < 0) return 0;
+  return (uint64_t)ti.runClocks;
+}
+
+/* ---- credential store ---- */
+static char auth_text[4096];
+static void auth_load(void) {
+  file_recover_new(AUTH_FILE);
+  int n = file_read_all(AUTH_FILE, auth_text, sizeof(auth_text));
+  if (n == -1) { g_auth_state = 0; alog("access: legacy (no credential store): every client has every scope"); return; }
+  if (n < 0 || auth_parse(&g_auth, auth_text, n) < 0) {
+    /* fail closed: a store exists but cannot be used. Recovery needs the console (README). */
+    g_auth.anon = 0;
+    g_auth_state = -1;
+    alog("access: credential store unreadable or malformed (%d): failing closed; recover with L+R+Triangle", n);
+    return;
+  }
+  g_auth_state = 1;
+  char sc[40];
+  scopes_str(g_auth.anon, sc, sizeof(sc));
+  alog("access: %d credentials, unauthenticated scopes: %s", auth_count(&g_auth, 0), sc);
+}
+
+int auth_store_commit(const char *text, int len) {
+  sceIoMkdir(AUTH_DIR, 0700);
+  int r = file_write_safe(AUTH_FILE, text, len);
+  if (r < 0) return r;
+  if (auth_parse(&g_auth, text, len) < 0) return -10;
+  g_auth_state = 1;
+  return 0;
+}
+
+static void auth_reset(const char *why) {
+  char moved[96];
+  SceIoStat st;
+  for (int i = 1; i < 100; i++) {
+    snprintf(moved, sizeof(moved), VWA_DIR "/auth.reset%d", i);
+    if (sceIoGetstat(moved, &st) < 0) break;
+  }
+  int r = sceIoRename(AUTH_DIR, moved);
+  alog("access: reset by %s: %s moved to %s (0x%08x); legacy mode until a new store is made", why, AUTH_DIR, moved, r);
+}
+
+/* ---- keep-awake and housekeeping ---- */
 static int keepawake_thread(SceSize args, void *argp) {
   for (;;) {
-    int held = screen_until > now_us();
-    if (keepawake_mode >= 1 || held) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+    uint64_t now = now_us();
+    int held = lease_active(&g_lease, now);
+    if (__atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED) >= 1 || held) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
     if (held) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
+    /* Expire finished gestures/holds on the 64-bit clock (common/gesture.h): one can never come back when
+     * the kernel's 32-bit microsecond clock wraps, even if no touch sample was taken meanwhile. */
+    if (kernel_ok && vwaKTouchSweep() > 0) __atomic_add_fetch(&g_stats.touch_sweeps, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_stats.awake_ticks, 1, __ATOMIC_RELAXED);
     sceKernelDelayThread(2 * 1000 * 1000);
   }
   return 0;
@@ -84,40 +133,84 @@ static int main_thread(SceSize args, void *argp) {
   sceKernelDelayThread(3 * 1000 * 1000);
   log_init();
   alog("---- boot ----");
-  alog("vwagent %s starting in pid 0x%x", VWA_VERSION_STR, sceKernelGetProcessId());
+  alog("vwagent %s (%s) starting in pid 0x%x", VWA_VERSION_STR, VWA_BUILD_ID, sceKernelGetProcessId());
+  g_stats.thid_main = sceKernelGetThreadId();
+  vwa_mutex_init(&g_stats.m, "vwa_stats");
 
   SceCtrlData pad;
   memset(&pad, 0, sizeof(pad));
   sceCtrlPeekBufferPositive(0, &pad, 1);
-  if ((pad.buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) == (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)) {
+  unsigned int lr = SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER;
+  if ((pad.buttons & (lr | SCE_CTRL_TRIANGLE)) == (lr | SCE_CTRL_TRIANGLE)) auth_reset("L+R+Triangle at start");
+  else if ((pad.buttons & lr) == lr) {
     alog("dormant: L+R held at start");
     return sceKernelExitDeleteThread(0);
   }
+  if (flag_exists("auth_reset")) { auth_reset("ux0:data/vwagent/auth_reset"); flag_remove("auth_reset"); }
   if (flag_exists("disabled")) {
     alog("dormant: %s/disabled exists", VWA_DIR);
     return sceKernelExitDeleteThread(0);
   }
   int starts = flag_read_int("starts", 0);
   if (starts >= 3) {
-    alog("dormant: %d starts in a row did not last 60 s; set %s/starts to 0 to retry", starts, VWA_DIR);
+    alog("dormant: %d starts in a row did not become healthy; set %s/starts to 0 to retry", starts, VWA_DIR);
     return sceKernelExitDeleteThread(0);
   }
   flag_write_int("starts", starts + 1);
 
-  int kv = vwaKApiVersion();
+  int kv = vwaKApiVersion();            /* weak import: an error code without the kernel module */
   kernel_ok = kv == VWA_KERNEL_API;
-  alog("kernel module api %d (%s)", kv, kernel_ok ? "ok" : "MISMATCH: screenshot/input off");
-  keepawake_mode = 1;                       /* 0.2.x saved the mode here; it is no longer read */
-  if (flag_exists("keepawake")) flag_remove("keepawake");
-  spawn("vwa_awake", keepawake_thread, NULL, 0x1000);   /* first: before anything that can wait */
+  memset(&g_kinfo, 0, sizeof(g_kinfo));
+  g_kinfo.size = sizeof(g_kinfo);
+  if (kernel_ok && vwaKInfo(&g_kinfo) < 0) memset(&g_kinfo, 0, sizeof(g_kinfo));
+  alog("kernel module api %d (%s), build %s, fw 0x%08x (%s)", kv, kernel_ok ? "ok" : "MISMATCH or missing: screenshot/input off",
+       kernel_ok ? g_kinfo.build : "-", g_kinfo.fw, g_kinfo.fw_validated ? "validated" : "NOT validated: touch off");
+  g_allow_unvalidated = flag_exists("allow_unvalidated");
+  if (g_allow_unvalidated) alog("allow_unvalidated present: touch injection allowed on this firmware");
+  VwaLdrInfo li;
+  memset(&li, 0, sizeof(li));
+  li.size = sizeof(li);
+  if (vwaLdrInfo(&li) >= 0 && li.version)
+    alog("loader v%u: booted slot %c (active %c, pending %c, reason %d, load 0x%08x, sync %d)", li.version,
+         li.booted ? li.booted : '-', li.active, li.pending, li.reason, li.load_ret, li.sync_ret);
 
-  net_start();
-  spawn("vwa_ftp", ftp_server, NULL, 0x2000);
-  spawn("vwa_cmd", cmd_server, NULL, 0x2000);
+  if (agent_random_hex(g_boot_id, 8) < 0) snprintf(g_boot_id, sizeof(g_boot_id), "%016llx", now_us());
+  g_keep.mode = 1;                      /* never saved: back to 1 at every boot */
+  if (flag_exists("keepawake")) flag_remove("keepawake");   /* 0.2.x saved the mode here */
+  lease_init(&g_lease);
+  rt_init(&g_rt);
+  own_init(&g_own);
+  auth_init(&g_auth);
+  auth_load();
+  __atomic_store_n(&g_health.ready, 1, __ATOMIC_RELEASE);
+
+  int ok = 1;
+  g_stats.thid_awake = spawn("vwa_awake", keepawake_thread, NULL, 0x1000);   /* first: before anything that can wait */
+  if (g_stats.thid_awake < 0) { ok = 0; alog("spawn vwa_awake 0x%08x", g_stats.thid_awake); }
+  g_health.net_ret = net_start();
+  g_stats.thid_ftp = spawn("vwa_ftp", ftp_server, NULL, 0x2000);
+  if (g_stats.thid_ftp < 0) { ok = 0; alog("spawn vwa_ftp 0x%08x", g_stats.thid_ftp); }
+  g_stats.thid_cmd = spawn("vwa_cmd", cmd_server, NULL, 0x2000);
+  if (g_stats.thid_cmd < 0) { ok = 0; alog("spawn vwa_cmd 0x%08x", g_stats.thid_cmd); }
+  g_health.threads_ok = ok;
 
   sceKernelDelayThread(60 * 1000 * 1000);
+  int logged = 0;
+  for (;;) {
+    int healthy = g_health.threads_ok && g_health.net_ret >= 0 && g_health.ftp_listening && g_health.cmd_listening;
+    if (healthy) break;
+    if (!logged) {
+      alog("not healthy yet: threads %d net 0x%08x ftp %d (0x%08x) cmd %d (0x%08x); the start counter stays at %d",
+           g_health.threads_ok, g_health.net_ret, g_health.ftp_listening, g_health.ftp_listen_err, g_health.cmd_listening,
+           g_health.cmd_listen_err, starts + 1);
+      logged = 1;
+    }
+    if (!g_health.threads_ok) return sceKernelExitDeleteThread(0);   /* cannot get better */
+    sceKernelDelayThread(5 * 1000 * 1000);
+  }
   flag_write_int("starts", 0);
-  alog("healthy after 60 s");
+  g_health.healthy = 1;
+  alog("healthy (listeners up, 60 s without a crash)");
   return sceKernelExitDeleteThread(0);
 }
 
@@ -129,5 +222,7 @@ int module_start(SceSize args, void *argp) {
 }
 
 int module_stop(SceSize args, void *argp) {
-  return SCE_KERNEL_STOP_SUCCESS;
+  /* The server and session threads run this module's code until SceShell exits; they block in accept/recv
+   * and cannot be stopped and joined safely. Unloading would leave them running freed code, so refuse. */
+  return SCE_KERNEL_STOP_CANCEL;
 }

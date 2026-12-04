@@ -4,11 +4,18 @@ if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
 endif()
 project(vwagent_plugin C)
 include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
-# KERNEL_STUBS: directory with libvwagent_stub.a from the kernel build
+# KERNEL_STUBS: directory with libvwagent_stub_weak.a from the kernel build
+# LOADER_STUBS: directory with libvwagent_ldr_stub_weak.a from the loader build
+if(NOT DEFINED VWA_BUILD_ID)
+  set(VWA_BUILD_ID "unknown")
+endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -Werror -std=gnu11 -O2 -nostdlib -fno-builtin-printf")
-link_directories(${KERNEL_STUBS})
-add_executable(vwagent_shell main.c util.c ftp.c cmd.c)
-target_link_libraries(vwagent_shell vwagent_stub SceLibKernel_stub SceKernelThreadMgr_stub SceKernelModulemgr_stub
-  SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak SceSysmodule_stub SceAppMgr_stub ScePower_stub
-  SceCtrl_stub gcc)
+add_compile_definitions(VWA_BUILD_ID="${VWA_BUILD_ID}")
+link_directories(${KERNEL_STUBS} ${LOADER_STUBS})
+add_executable(vwagent_shell main.c util.c ftp.c cmd.c proto.c lease.c reqtab.c owner.c sha256.c auth.c dispatch.c)
+# Both kernel libraries are imported weakly: without the kernel module (or the A/B loader) the plugin still
+# loads and its servers start; the calls then return an error and the features are reported as off.
+target_link_libraries(vwagent_shell vwagent_stub_weak vwagent_ldr_stub_weak SceLibKernel_stub
+  SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak
+  SceSysmodule_stub SceAppMgr_stub ScePower_stub SceCtrl_stub gcc)
 vita_create_self(vwagent.suprx vwagent_shell CONFIG exports.yml UNSAFE)

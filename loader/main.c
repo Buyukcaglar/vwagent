@@ -89,6 +89,13 @@ static int read_rec(int i, LdrRec *r) {
  * loads the pending slot, and that order only protects against a boot loop if the try is on the card when a
  * crash in the new code happens. A sync error is a write error (the caller then boots the active slot).
  * *r changes only on success, so the record in RAM always matches the one on the card. */
+/* psp2kern declares the second argument as int *status: always pass a valid pointer, never NULL. A sync
+ * error is reported to the caller (write_rec then boots the active slot). */
+static int ldr_sync(SceUID fd) {
+  int status = 0;
+  return ksceIoSyncByFd(fd, &status);
+}
+
 static int write_rec(LdrRec *r) {
   LdrRec w = *r;
   w.seq = r->seq + 1;
@@ -100,7 +107,7 @@ static int write_rec(LdrRec *r) {
   SceUID fd = ksceIoOpen(p, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
   if (fd < 0) return fd;
   int k = ksceIoWrite(fd, t, n);
-  int y = k == n ? ksceIoSyncByFd(fd, 0) : 0;
+  int y = k == n ? ldr_sync(fd) : 0;
   int c = ksceIoClose(fd);
   if (k != n) return k < 0 ? k : -1;
   if (y < 0) return y;
@@ -131,7 +138,7 @@ static int sync_plugin(char slot) {
   if (n < 0) ok = 0;
   /* Best effort: the copy does not have to be durable, every boot compares it with the slot and copies again
    * if a crash left it torn. A sync error therefore does not fail the boot. */
-  if (ok) ksceIoSyncByFd(out, 0);
+  if (ok) ldr_sync(out);
   ksceIoClose(in);
   if (ksceIoClose(out) < 0) ok = 0;
   if (!ok) return -3;
@@ -280,7 +287,7 @@ static void dry_boot(void) {
   int po = ksceIoOpen(pp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666), pw = -1, ps = -1, pc = -1, pr = -1, pm = -1;
   if (po >= 0) {
     pw = ksceIoWrite(po, probe, sizeof(probe) - 1);
-    ps = ksceIoSyncByFd(po, 0);
+    ps = ldr_sync(po);
     pc = ksceIoClose(po);
     SceUID fd = ksceIoOpen(pp, SCE_O_RDONLY, 0);
     if (fd >= 0) {
@@ -310,7 +317,7 @@ static void dry_boot(void) {
   n = ldr_put_c(t, n, sizeof(t), '\n');
   if (n < 0) return;
   SceUID fd = ksceIoOpen(VWA_LDR_DIR "/dryrun.txt", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
-  if (fd >= 0) { ksceIoWrite(fd, t, n); ksceIoSyncByFd(fd, 0); ksceIoClose(fd); }
+  if (fd >= 0) { ksceIoWrite(fd, t, n); ldr_sync(fd); ksceIoClose(fd); }
 }
 
 int vwaLdrInfo(VwaLdrInfo *uout) {

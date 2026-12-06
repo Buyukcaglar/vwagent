@@ -24,7 +24,9 @@ stats = {"captures": 0, "explicit_errors": 0, "oom": 0, "zero": 0, "zero_display
 stop = threading.Event()
 display_off = threading.Event()     # set from "screen off" until 1 s after "screen on"
 marks = {"t0": time.monotonic(), "screen_on": None, "phase": "start"}
-zero_frames = []                    # the first 30 all-zero frames: when, whose framebuffer, which phase
+zero_frames = []                    # first all-zero frame of each phase: when, whose framebuffer, vblank
+zero_by_phase = {}                  # phase -> [zero frames, distinct vblank counts]
+errors = []                         # first 20 capture errors: phase, kind, text
 
 
 def observer():
@@ -37,7 +39,10 @@ def observer():
             if not any(data):
                 key = "zero_display_off" if off or display_off.is_set() else "zero"
                 stats[key] += 1
-                if len(zero_frames) < 30:
+                zp = zero_by_phase.setdefault(marks["phase"], [0, set()])
+                zp[0] += 1
+                zp[1].add(info.get("vblank"))
+                if zp[0] == 1:
                     son = marks["screen_on"]
                     zero_frames.append({"kind": key, "t": round(time.monotonic() - marks["t0"], 2), "phase": marks["phase"],
                                         "since_screen_on": round(time.monotonic() - son, 2) if son else None,
@@ -46,8 +51,12 @@ def observer():
         except vwa.CaptureError as e:
             k = "oom" if "out of memory" in str(e) else "explicit_errors" if "E_" in str(e) else "short"
             stats[k] += 1
-        except (OSError, vwa.AgentError):
+            if len(errors) < 20:
+                errors.append({"phase": marks["phase"], "kind": k, "error": f"CaptureError: {e}"})
+        except (OSError, vwa.AgentError) as e:
             stats["short"] += 1
+            if len(errors) < 20:
+                errors.append({"phase": marks["phase"], "kind": "short", "error": f"{type(e).__name__}: {e}"})
 
 
 def unlock_retrying(tries=6):
@@ -91,8 +100,15 @@ with a.control("hwgate-transitions", ttl=120), a.screen_on_lease(120):
     t.join(30)
 g.data["stats"] = stats
 g.data["zero_frames"] = zero_frames
-for z in zero_frames[:10]:
-    g.note(f"zero frame: {z}")
+g.data["errors"] = errors
+for e in errors:
+    g.note(f"capture error: {e}")
+g.data["zero_by_phase"] = {k: {"frames": v[0], "vblanks": sorted(x for x in v[1] if x is not None)[:10]}
+                           for k, v in zero_by_phase.items()}
+for k, v in g.data["zero_by_phase"].items():
+    g.note(f"zero frames in {k}: {v['frames']} (vblank values {v['vblanks']})")
+for z in zero_frames[:12]:
+    g.note(f"first zero frame: {z}")
 g.check("no silently short capture", stats["short"] == 0, str(stats))
 g.check("no all-zero full capture while the display is on", stats["zero"] == 0, str(stats))
 sys.exit(g.finish())

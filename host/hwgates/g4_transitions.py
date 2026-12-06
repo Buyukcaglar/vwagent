@@ -47,6 +47,7 @@ with a.control("hwgate-transitions", ttl=120), a.screen_on_lease(120):
             time.sleep(2)
             a.raw("screen on")
             time.sleep(2)
+            a.unlock()          # screen off engages the lock screen: launches behind it never reach the foreground
         except vwa.AgentError as e:
             g.check(f"round {r}", False, repr(e))
     stop.set()

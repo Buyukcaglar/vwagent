@@ -288,6 +288,13 @@ class Console:
         boot = self.boot_count
         rf = c.makefile("rb")
         sess = {"scopes": self.st.anon if self.agent["proto"] >= 2 else 7, "nonce": None, "own": None}
+        n = self.faults.get("refuse_sessions")
+        if n:                       # the agent's MAX_SESSIONS refusal: one line, then close
+            self.faults["refuse_sessions"] = n - 1
+            if n == 1:
+                self.faults.pop("refuse_sessions")
+            c.sendall(b"ERR too many sessions" + bytes([10]))
+            return
         while True:
             line = rf.readline(4096)
             if not line or boot != self.boot_count or not self.agent_up():

@@ -146,6 +146,24 @@ class Control(unittest.TestCase):
             a.raw("press circle 50")                              # token re-presented after a reconnect
         b.raw("press cross 50")
 
+    def test_refused_session_is_not_taken_for_an_old_agent(self):
+        a = agent(self.c)
+        self.c.fault("refuse_sessions", 1)
+        with self.assertRaises(OSError):                            # SessionRefused, or a reset if the
+            a.raw("press cross 50")                                 # close overtakes the line: never proto 1
+        self.assertNotEqual(a.proto, 1)
+        self.assertEqual(count(self.c, "press"), 0)
+        self.assertTrue(a.raw("press cross 50").startswith("press"))   # next connection: protocol 2
+        self.assertEqual(a.proto, 2)
+
+    def test_ownership_survives_a_refused_renew_connection(self):
+        a = agent(self.c)
+        with a.control("runner-a", ttl=3, renew=0.5):
+            time.sleep(0.7)
+            self.c.fault("refuse_sessions", 1)                     # one renew connection refused
+            time.sleep(1.5)                                        # later renews get through
+            a.raw("press cross 50")
+
     def test_launch_and_close_verify_completion(self):
         a = agent(self.c)
         a.launch("ABCD12345", wait=2)

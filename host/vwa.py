@@ -81,6 +81,11 @@ class OutcomeUnknown(AgentError):
         self.line, self.req_id, self.state = line, req_id, state
 
 
+class SessionRefused(ConnectionError):
+    """The agent refused the connection itself (ERR too many sessions): nothing was sent on it, so it is a
+    plain connection failure (an OSError), safe to retry later. Not a sign of an old agent."""
+
+
 class CompletionTimeout(AgentError, TimeoutError):
     """The command was accepted but its effect (app running, app gone, new boot...) was not seen in time."""
 
@@ -188,10 +193,16 @@ class Agent:
                 self._auth(self.info["nonce"])
             if self.own_token:
                 self._plain(f"own use {self.own_token}")
-        else:
+        elif rep.startswith("ERR unknown command"):
+            # 0.3.0 answers exactly this: that is how protocol 1 is recognised, and nothing else is
             if not self.legacy_ok:
                 raise AgentError(f"agent does not speak protocol 2: {rep}")
             self.proto, self.info = 1, None
+        else:
+            # e.g. "ERR too many sessions" (sent before the agent closes the socket): a refused connection,
+            # not an old agent. Mistaking it for 0.3.0 would send mutations without request ids.
+            self.close_conn()
+            raise SessionRefused(f"agent refused the session: {rep}")
 
     def _new_nonce(self):
         self.nonce, self.seq = secrets.token_hex(6), 0

@@ -112,7 +112,11 @@ static void auth_load(void) {
 }
 
 int auth_store_commit(const char *text, int len) {
-  sceIoMkdir(AUTH_DIR, 0700);
+  /* 0777 like every other directory the agent makes: on the Vita the owner bits (0700) are the system class,
+   * which a user process cannot request, and the mkdir failed (hardware, 2026-12-06: pairing gave E_SAVE
+   * 0x80010002 because ux0:data/vwagent/auth was never created). Access is enforced by the FTP path policy. */
+  int m = sceIoMkdir(AUTH_DIR, 0777);
+  if (m < 0 && m != (int)0x80010011) return m;   /* 0x80010011: already exists */
   int r = file_write_safe(AUTH_FILE, text, len);
   if (r < 0) return r;
   if (auth_parse(&g_auth, text, len) < 0) return -10;

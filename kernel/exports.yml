@@ -22,3 +22,4 @@ vwagent:
         - vwaKFbReadEx
         - vwaKTouchSweep
         - vwaKInfo
+        - vwaKFbDiag

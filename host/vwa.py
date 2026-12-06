@@ -98,8 +98,8 @@ class CaptureError(AgentError):
     pass
 
 
-READ_ONLY = {"hello", "ping", "help", "state", "stats", "caps", "diag", "touchdiag", "req", "keys", "screenshot",
-             "capture", "quit"}
+READ_ONLY = {"hello", "ping", "help", "state", "stats", "caps", "diag", "touchdiag", "fbdiag", "req", "keys",
+             "screenshot", "capture", "quit"}
 
 
 def is_read_only(line):
@@ -382,6 +382,12 @@ class Agent:
 
     def stats(self):
         return json.loads(self.raw("stats"))
+
+    def fbdiag(self, pids=()):
+        """Every view of what is on screen (kernel API 8): SceDisplay's configured framebuffer (req -1) and each
+        process's own, for SceShell, the apps AppMgr lists and the ones it listed recently (or `pids`), and
+        whether those processes still exist. Use it when the foreground/capture disagrees with the screen."""
+        return json.loads(self.raw(" ".join(["fbdiag"] + [str(p) for p in pids])))
 
     def caps(self):
         return self.hello()["caps"] if self.probe() >= 2 else {}
@@ -1220,6 +1226,8 @@ def main(argv):
         print(json.dumps(getattr(a, cmd)(), indent=1))
     elif cmd == "caps":
         print(json.dumps(a.caps(), indent=1))
+    elif cmd == "fbdiag":
+        print(json.dumps(a.fbdiag([int(p, 0) for p in args]), indent=1))
     elif cmd == "screenshot":
         out = args[0] if args else time.strftime("vita_%Y%m%d_%H%M%S.png")
         info = a.screenshot_png(out)

@@ -60,6 +60,15 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(count(self.c, "press"), 1)
         self.assertTrue(any(e[1].startswith("req ") for e in self.c.events if e[0] == "cmd"))
 
+    def test_fbdiag_is_read_only_and_passes_pids(self):
+        self.c = console(api=8)
+        a = agent(self.c)
+        self.assertTrue(vwa.is_read_only("fbdiag 0x11d83"))
+        d = a.fbdiag([0x11D83])
+        self.assertEqual([p["pid"] for p in d["procs"]], [0x11D83])
+        self.assertEqual({(e["req"], e["index"]) for e in d["fb"]}, {(r, i) for r in (-1, 3, 0x11D83) for i in (0, 1)})
+        self.assertEqual(count(self.c, "fbdiag 73091"), 1)
+
     def test_lost_error_reply_is_confirmed_failure(self):
         self.c = console()
         a = agent(self.c)
@@ -379,7 +388,7 @@ class Jobs(unittest.TestCase):
 
 class Misc(unittest.TestCase):
     def test_read_only_classification(self):
-        for l in ("state", "screen hold 60", "keepawake", "own status", "update", "capture 0 0 1 1", "req a.1"):
+        for l in ("state", "fbdiag", "screen hold 60", "keepawake", "own status", "update", "capture 0 0 1 1", "req a.1"):
             self.assertTrue(vwa.is_read_only(l), l)
         for l in ("press cross", "launch X", "keepawake 1", "own acquire x", "update commit", "screen on", "reboot"):
             self.assertFalse(vwa.is_read_only(l), l)

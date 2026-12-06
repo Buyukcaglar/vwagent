@@ -42,6 +42,19 @@ static void reply_json(Sess *s, JBuf *j) {
   sess_send_raw(s, "\n", 1);
 }
 
+/* App processes AppMgr listed recently (newest first), for fbdiag: on 2026-12-06 a game was on screen while
+ * AppMgr listed nothing, so the pids it listed before are the only handle on such a process.
+ * Sessions update it without a lock: a race can only drop or repeat an entry of this diagnostic list. */
+static int g_seen_pids[VWA_FBDIAG_PIDS];
+
+static void seen_pid(int pid) {
+  if (pid <= 0 || __atomic_load_n(&g_seen_pids[0], __ATOMIC_RELAXED) == pid) return;
+  int i = 0;
+  while (i < VWA_FBDIAG_PIDS - 1 && __atomic_load_n(&g_seen_pids[i], __ATOMIC_RELAXED) != pid) i++;
+  for (; i > 0; i--) __atomic_store_n(&g_seen_pids[i], __atomic_load_n(&g_seen_pids[i - 1], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+  __atomic_store_n(&g_seen_pids[0], pid, __ATOMIC_RELAXED);
+}
+
 static void titleid_of_pid(SceUID pid, char *out, int cap) {
   char name[32] = {0};
   if (pid == sceKernelGetProcessId()) { str_copy(out, "main", cap); return; }
@@ -189,6 +202,7 @@ static void h_state(Sess *s, char *arg) {
   int cnt = sceAppMgrGetRunningAppIdListForShell(ids, 16);
   for (int i = 0; i < cnt && i < 16; i++) {
     SceUID pid = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
+    seen_pid(pid);
     titleid_of_pid(pid, tid, sizeof(tid));
     jb_add(&j, "%s{\"titleid\":", i ? "," : "");
     jb_str(&j, tid);
@@ -267,6 +281,66 @@ static void h_touchdiag(Sess *s, char *arg) {
                 "\"last_ret\":%d,\"driver_cb\":%u,\"driver_calls\":%u,\"driver_written\":%u,\"gen\":%u,\"cb_expired\":%u,\"sweeps\":%u}",
              r, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], (int)t[11], t[12], t[13], t[14],
              ki.touch_gen, ki.touch_cb_expired, ki.touch_sweeps);
+}
+
+/* fbdiag [PID...]: every view of "what is on screen" (API 8 kernel). Without PIDs it looks at the app processes
+ * AppMgr lists now and the ones it listed recently. */
+static void h_fbdiag(Sess *s, char *arg) {
+  if (!agent_kernel_ok() || g_kinfo.api < 8) { sess_reply(s, "ERR E_UNSUPPORTED fbdiag needs kernel API 8"); return; }
+  VwaFbDiag d;
+  memset(&d, 0, sizeof(d));
+  d.size = sizeof(d);
+  char tok[16];
+  const char *p = arg;
+  int tl;
+  while ((tl = tok_next(&p, tok, sizeof(tok))) != 0) {
+    uint32_t v;
+    if (tl < 0 || d.npids >= VWA_FBDIAG_PIDS || parse_uint(tok, 0x7FFFFFFF, &v) < 0 || !v) {
+      sess_reply(s, "ERR usage: fbdiag [PID...] (at most %d)", VWA_FBDIAG_PIDS);
+      return;
+    }
+    d.pids[d.npids++] = (int)v;
+  }
+  SceInt32 ids[16];
+  int cnt = sceAppMgrGetRunningAppIdListForShell(ids, 16);
+  int apps[16], napps = 0;
+  for (int i = 0; i < cnt && i < 16; i++) {
+    apps[napps] = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
+    seen_pid(apps[napps]);
+    napps++;
+  }
+  if (!d.npids)
+    for (int i = 0; i < VWA_FBDIAG_PIDS; i++) {
+      int pid = __atomic_load_n(&g_seen_pids[i], __ATOMIC_RELAXED);
+      if (pid > 0) d.pids[d.npids++] = pid;
+    }
+  int r = vwaKFbDiag(&d);
+  if (r < 0) { sess_reply(s, "ERR E_FBDIAG 0x%08x", r); return; }
+  char jb_mem[3072], tid[32];
+  JBuf j;
+  jb_init(&j, jb_mem, sizeof(jb_mem));
+  jb_add(&j, "{\"head\":%d,\"shell_pid\":%d,\"self_pid\":%d,\"apps_ret\":%d,\"apps\":[", d.head, d.shell_pid,
+         sceKernelGetProcessId(), cnt < 0 ? cnt : 0);
+  for (int i = 0; i < napps; i++) jb_add(&j, "%s%d", i ? "," : "", apps[i]);
+  jb_add(&j, "],\"procs\":[");
+  for (unsigned int i = 0; i < d.npids; i++) {
+    titleid_of_pid(d.pids[i], tid, sizeof(tid));
+    jb_add(&j, "%s{\"pid\":%d,\"titleid\":", i ? "," : "", d.pids[i]);
+    jb_str(&j, tid);
+    jb_add(&j, ",\"ret\":\"0x%08x\",\"ppid\":%d}", (unsigned)d.proc_ret[i], d.ppid[i]);
+  }
+  jb_add(&j, "],\"fb\":[");
+  for (unsigned int i = 0; i < d.nent && i < VWA_FBDIAG_ENTS; i++) {
+    const VwaFbDiagEnt *e = &d.ent[i];
+    titleid_of_pid(e->pid, tid, sizeof(tid));
+    jb_add(&j, "%s{\"req\":%d,\"index\":%u,\"ret\":\"0x%08x\",\"pid\":%d,\"owner\":", i ? "," : "", e->req_pid, e->index,
+           (unsigned)e->ret, e->pid);
+    jb_str(&j, tid);
+    jb_add(&j, ",\"base\":\"0x%08x\",\"w\":%u,\"h\":%u,\"pitch\":%u,\"format\":%u,\"vblank\":%u}", e->base, e->width,
+           e->height, e->pitch, e->pixelformat, e->vblankcount);
+  }
+  jb_add(&j, "]}");
+  reply_json(s, &j);
 }
 
 /* ---- captures ----
@@ -872,7 +946,7 @@ static cmd_fn const FNS[CMD_COUNT] = {
   [CMD_CLOSE] = h_close, [CMD_URI] = h_uri, [CMD_PRESS] = h_press, [CMD_HOLD] = h_hold, [CMD_RELEASE] = h_release,
   [CMD_TOUCH] = h_touch, [CMD_SWIPE] = h_swipe, [CMD_REBOOT] = h_reboot, [CMD_DISABLE] = h_disable,
   [CMD_ENABLE] = h_enable, [CMD_LOG] = h_log, [CMD_MEASURE] = h_measure, [CMD_UPDATE] = h_update, [CMD_PAIR] = h_pair,
-  [CMD_KEYS] = h_keys, [CMD_REVOKE] = h_revoke, [CMD_AUTHMODE] = h_authmode};
+  [CMD_KEYS] = h_keys, [CMD_REVOKE] = h_revoke, [CMD_AUTHMODE] = h_authmode, [CMD_FBDIAG] = h_fbdiag};
 
 static DispatchCtx DCTX = {&g_rt, &g_own, &g_auth, agent_now};
 

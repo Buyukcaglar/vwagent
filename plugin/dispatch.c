@@ -38,6 +38,7 @@ const CmdSpec CMD_SPECS[CMD_COUNT] = {
   [CMD_KEYS]       = {"keys", SC_MAINT, 0},
   [CMD_REVOKE]     = {"revoke", SC_MAINT, F_MUT | F_GLOBAL},
   [CMD_AUTHMODE]   = {"authmode", SC_OBSERVE, F_MUT},            /* set: maint + global + authenticated */
+  [CMD_FBDIAG]     = {"fbdiag", SC_OBSERVE, 0},
 };
 
 int sess_reply(Sess *s, const char *fmt, ...) {

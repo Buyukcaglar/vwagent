@@ -12,6 +12,6 @@ add_compile_definitions(VWA_BUILD_ID="${VWA_BUILD_ID}")
 add_executable(vwagent main.c)
 target_link_libraries(vwagent taihenForKernel_stub SceDisplayForDriver_stub SceSysmemForDriver_stub
   SceThreadmgrForDriver_stub SceSysclibForDriver_stub SceKernelSuspendForDriver_stub SceModulemgrForDriver_stub
-  taihenModuleUtils_stub gcc)
+  taihenModuleUtils_stub SceProcessmgrForDriver_stub SceSysrootForDriver_stub gcc)
 vita_create_self(vwagent.skprx vwagent CONFIG exports.yml UNSAFE)
 vita_create_stubs(stubs vwagent ${CMAKE_CURRENT_SOURCE_DIR}/exports.yml KERNEL)

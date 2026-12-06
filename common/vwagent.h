@@ -3,7 +3,7 @@
 #define VWAGENT_H
 
 #define VWA_VERSION_STR "0.4.0"
-#define VWA_KERNEL_API  7
+#define VWA_KERNEL_API  8
 #ifndef VWA_BUILD_ID
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
 #endif
@@ -56,6 +56,32 @@ typedef struct VwaKInfo {
   unsigned int touch_cb_expired;/* gestures expired inside the driver callback */
 } VwaKInfo;
 
+/* (API 8) Display/process diagnostics for "which framebuffer is on screen" (vwaKFbDiag). The agent names the
+ * framebuffer that SceDisplay reports as configured for the primary head (pid -1, index 0 then 1). On
+ * 2026-12-06 that was SceShell's, frozen, and AppMgr listed no app, while a game was on screen after an earlier
+ * crash of the same game. This reports every view of the display state so the next occurrence shows which view
+ * is wrong. */
+#define VWA_FBDIAG_PIDS 4
+#define VWA_FBDIAG_ENTS (2 * (2 + VWA_FBDIAG_PIDS))   /* (-1, shell, pids[]) x index 0/1 */
+typedef struct VwaFbDiagEnt {
+  int req_pid;                  /* -1: the framebuffer configured for the head and index; otherwise that process's */
+  unsigned int index;
+  int ret;                      /* ksceDisplayGetProcFrameBufInternal */
+  int pid;                      /* owner it reports */
+  unsigned int base, width, height, pitch, pixelformat, vblankcount;
+} VwaFbDiagEnt;
+typedef struct VwaFbDiag {
+  unsigned int size;            /* sizeof(VwaFbDiag), set by the caller */
+  unsigned int npids;           /* in: entries of pids[] to look at */
+  int pids[VWA_FBDIAG_PIDS];    /* in: processes to look at (e.g. apps AppMgr listed earlier) */
+  int head;
+  int shell_pid;                /* ksceKernelSysrootGetShellPid */
+  int proc_ret[VWA_FBDIAG_PIDS];/* ksceKernelGetProcessInfo(pids[i]): >= 0 the process exists */
+  int ppid[VWA_FBDIAG_PIDS];
+  unsigned int nent;
+  VwaFbDiagEnt ent[VWA_FBDIAG_ENTS];
+} VwaFbDiag;
+
 /* Syscalls exported by vwagent.skprx (library vwagent_user). All return <0 on error. */
 int vwaKApiVersion(void);
 /* Describe the framebuffer currently on screen. */
@@ -103,5 +129,7 @@ int vwaKTouchRec(unsigned int arm);
 int vwaKTouchRecGet(void *dst, unsigned int size);
 /* (API 7) Kernel module identity, firmware and touch state. */
 int vwaKInfo(VwaKInfo *out);
+/* (API 8) Fill d (d->size, d->npids and d->pids set by the caller). Reads only. */
+int vwaKFbDiag(VwaFbDiag *d);
 
 #endif

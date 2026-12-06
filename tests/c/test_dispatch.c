@@ -14,7 +14,7 @@ static uint64_t fake_now(void) { return now_val; }
 #define H(name) static void h_##name(Sess *s, char *arg) { (void)arg; calls[CMD_##name]++; sess_reply(s, "OK " #name " %d", calls[CMD_##name]); }
 H(HELLO) H(AUTH) H(PING) H(HELP) H(STATE) H(STATS) H(CAPS) H(DIAG) H(TOUCHDIAG) H(SCREENSHOT) H(CAPTURE) H(TOUCHREC)
 H(REQ) H(OWN) H(SCREEN) H(KEEPAWAKE) H(LAUNCH) H(CLOSE) H(URI) H(PRESS) H(HOLD) H(RELEASE) H(TOUCH) H(SWIPE)
-H(REBOOT) H(DISABLE) H(ENABLE) H(LOG) H(MEASURE) H(UPDATE) H(PAIR) H(KEYS) H(REVOKE) H(AUTHMODE)
+H(REBOOT) H(DISABLE) H(ENABLE) H(LOG) H(MEASURE) H(UPDATE) H(PAIR) H(KEYS) H(REVOKE) H(AUTHMODE) H(FBDIAG)
 static void h_QUIT(Sess *s, char *arg) { (void)arg; calls[CMD_QUIT]++; sess_reply(s, "OK bye"); s->quit = 1; }
 static void h_silent(Sess *s, char *arg) { (void)s; (void)arg; }
 static cmd_fn FNS[CMD_COUNT] = {
@@ -25,7 +25,7 @@ static cmd_fn FNS[CMD_COUNT] = {
   [CMD_CLOSE] = h_CLOSE, [CMD_URI] = h_URI, [CMD_PRESS] = h_PRESS, [CMD_HOLD] = h_HOLD, [CMD_RELEASE] = h_RELEASE,
   [CMD_TOUCH] = h_TOUCH, [CMD_SWIPE] = h_SWIPE, [CMD_REBOOT] = h_REBOOT, [CMD_DISABLE] = h_DISABLE,
   [CMD_ENABLE] = h_ENABLE, [CMD_LOG] = h_LOG, [CMD_MEASURE] = h_MEASURE, [CMD_UPDATE] = h_UPDATE, [CMD_PAIR] = h_PAIR,
-  [CMD_KEYS] = h_KEYS, [CMD_REVOKE] = h_REVOKE, [CMD_AUTHMODE] = h_AUTHMODE};
+  [CMD_KEYS] = h_KEYS, [CMD_REVOKE] = h_REVOKE, [CMD_AUTHMODE] = h_AUTHMODE, [CMD_FBDIAG] = h_FBDIAG};
 
 static ReqTab rt; static Owner own; static AuthStore au;
 static DispatchCtx D = {&rt, &own, &au, fake_now};

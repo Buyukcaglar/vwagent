@@ -16,6 +16,8 @@
 #include <psp2kern/kernel/sysmem.h>
 #include <psp2kern/kernel/threadmgr.h>
 #include <psp2kern/kernel/suspend.h>
+#include <psp2kern/kernel/processmgr.h>
+SceUID ksceKernelSysrootGetShellPid(void);   /* SceSysrootForDriver (sysroot.h would redefine ENTER_SYSCALL) */
 #include <psp2kern/display.h>
 #include <psp2kern/ctrl.h>
 #include <taihen.h>
@@ -91,6 +93,50 @@ static void fill_info(VwaFbInfo *o, const SceDisplayFrameBufInfo *fi, int head) 
 }
 
 int vwaKApiVersion(void) { return VWA_KERNEL_API; }
+
+int vwaKFbDiag(VwaFbDiag *ud) {
+  unsigned int state;
+  ENTER_SYSCALL(state);
+  VwaFbDiag d;
+  int ret = ksceKernelCopyFromUser(&d, ud, sizeof(d));
+  if (ret >= 0 && (d.size != sizeof(d) || d.npids > VWA_FBDIAG_PIDS)) ret = VWA_KERR_ARGS;
+  if (ret >= 0) {
+    d.head = ksceDisplayGetPrimaryHead();
+    d.shell_pid = ksceKernelSysrootGetShellPid();
+    int req[2 + VWA_FBDIAG_PIDS], nreq = 0;
+    req[nreq++] = -1;
+    req[nreq++] = d.shell_pid;
+    for (unsigned int i = 0; i < d.npids; i++) {
+      SceKernelProcessInfo pi;
+      __builtin_memset(&pi, 0, sizeof(pi));
+      pi.size = sizeof(pi);
+      d.proc_ret[i] = ksceKernelGetProcessInfo(d.pids[i], &pi);
+      d.ppid[i] = d.proc_ret[i] >= 0 ? pi.ppid : 0;
+      req[nreq++] = d.pids[i];
+    }
+    d.nent = 0;
+    for (int r = 0; r < nreq; r++)
+      for (unsigned int index = 0; index < 2; index++) {
+        SceDisplayFrameBufInfo fi;
+        __builtin_memset(&fi, 0, sizeof(fi));
+        fi.size = sizeof(fi);
+        VwaFbDiagEnt *e = &d.ent[d.nent++];
+        e->req_pid = req[r];
+        e->index = index;
+        e->ret = ksceDisplayGetProcFrameBufInternal(req[r], d.head, index, &fi);
+        e->pid = fi.pid;
+        e->base = (unsigned int)fi.framebuf.base;
+        e->width = fi.framebuf.width;
+        e->height = fi.framebuf.height;
+        e->pitch = fi.framebuf.pitch;
+        e->pixelformat = fi.framebuf.pixelformat;
+        e->vblankcount = fi.vblankcount;
+      }
+    ret = ksceKernelCopyToUser(ud, &d, sizeof(d));
+  }
+  EXIT_SYSCALL(state);
+  return ret;
+}
 
 int vwaKFbInfo(VwaFbInfo *uinfo) {
   unsigned int state;

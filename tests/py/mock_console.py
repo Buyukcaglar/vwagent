@@ -323,7 +323,7 @@ class Console:
             if not nonce or not seq.isdigit() or int(seq) < 1:
                 return "ERR E_BAD_ID request id must be @<nonce>.<seq>"
             name = line.split(" ", 1)[0]
-        mut = name not in ("hello", "ping", "state", "stats", "caps", "req", "screenshot", "capture", "keys", "help")
+        mut = name not in ("hello", "ping", "state", "stats", "caps", "req", "screenshot", "capture", "keys", "help", "fbdiag")
         if rid and mut and name != "pair":
             nonce, seq = rid.split(".")
             key, h = (nonce, int(seq)), hashlib.sha256(line.encode()).hexdigest()
@@ -514,6 +514,13 @@ class Console:
             return self._send_capture(c, x, y, ww, hh, step)
         if name == "stats":
             return "OK {}"
+        if name == "fbdiag":
+            pids = [int(p, 0) for p in arg.split()] or [1] * bool(self.apps)
+            ent = lambda req, i: {"req": req, "index": i, "ret": "0x00000000", "pid": 2 if self.apps else 3,
+                                  "owner": self.fg, "base": "0x0", "w": 960, "h": 544, "pitch": 960, "format": 0, "vblank": 1}
+            return "OK " + json.dumps({"head": 0, "shell_pid": 3, "self_pid": 3, "apps_ret": 0, "apps": [1] * len(self.apps),
+                                       "procs": [{"pid": p, "titleid": "pid:0x%x" % p, "ret": "0x00000000", "ppid": 3} for p in pids],
+                                       "fb": [ent(r, i) for r in [-1, 3] + pids for i in (0, 1)]})
         return f"ERR unknown command '{name}'"
 
     def _owner_ok(self, sess):

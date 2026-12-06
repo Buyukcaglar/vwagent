@@ -5,8 +5,11 @@ mixed or zero-filled; launch/close report real completion.
   python host/hwgates/g4_transitions.py --title TITLEID [--rounds 10]
 TITLEID: an installed app that is safe to start and close (e.g. VITASHELL). Expected: all PASS; capture errors,
 if any, are explicit (E_FB_CHANGED / E_NO_FB / out of memory, counted), and no full-screen capture taken while the
-display is on is all zero bytes. Zero frames while the display is off (from "screen off" until 1 s after
-"screen on") are counted separately and recorded, not failed: the display really can be black then.
+display is on is all zero bytes, with two recorded exceptions: zero frames while the display is off (from
+"screen off" until 1 s after "screen on"), and the launch hand-over: during a launch, SceShell ("main") stops
+presenting and its framebuffer is black for ~2 s (console 2026-12-06: 25-44 frames per launch, every round, vblank
+frozen at one or two values). Accepted narrowly: phase is a launch, the framebuffer is SceShell's, and its vblank
+is within 4 of the first zero frame of that launch. Any other zero frame fails.
 Screen off engages the lock screen, so each round unlocks; the agent may refuse the unlock's small capture with
 "out of memory" while the observer captures continuously (an explicit refusal): it is retried."""
 import sys, threading, time
@@ -19,7 +22,8 @@ if not title:
     print(__doc__)
     sys.exit(2)
 a, obs = g.agent(), g.agent()
-stats = {"captures": 0, "explicit_errors": 0, "oom": 0, "zero": 0, "zero_display_off": 0, "short": 0, "mixed": 0,
+stats = {"captures": 0, "explicit_errors": 0, "oom": 0, "zero": 0, "zero_display_off": 0, "zero_launch_handover": 0,
+         "short": 0, "mixed": 0,
          "unlock_retries": 0}
 stop = threading.Event()
 display_off = threading.Event()     # set from "screen off" until 1 s after "screen on"
@@ -27,6 +31,7 @@ marks = {"t0": time.monotonic(), "screen_on": None, "phase": "start"}
 zero_frames = []                    # first all-zero frame of each phase: when, whose framebuffer, vblank
 zero_by_phase = {}                  # phase -> [zero frames, distinct vblank counts]
 errors = []                         # first 20 capture errors: phase, kind, text
+handover_vblank = {}                # launch phase -> vblank of its first SceShell zero frame
 
 
 def observer():
@@ -38,6 +43,11 @@ def observer():
             stats["mixed"] += bool(end.get("mixed"))
             if not any(data):
                 key = "zero_display_off" if off or display_off.is_set() else "zero"
+                ph, vb = marks["phase"], info.get("vblank")
+                if key == "zero" and ph.endswith("launch") and info.get("foreground") == "main" and vb is not None:
+                    first = handover_vblank.setdefault(ph, vb)
+                    if 0 <= vb - first <= 4:
+                        key = "zero_launch_handover"
                 stats[key] += 1
                 zp = zero_by_phase.setdefault(marks["phase"], [0, set()])
                 zp[0] += 1

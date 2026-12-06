@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate 1 (read-only, after the update): the running agent is exactly the build in out/, healthy, on firmware 3.74,
+"""Gate 1 (read-only, after the update): the running agent is exactly the build in out/, healthy, on the validated SceTouch build,
 booted from the committed loader slot, and its capabilities match.
 
   python host/hwgates/g1_identity.py [--out DIR]
@@ -19,7 +19,7 @@ g.check("version", h["version"] == m["version"], f"{h['version']} vs {m['version
 g.check("build id", h["build"] == m["build_id"], f"{h['build']} vs {m['build_id']}")
 k = h["kernel"]
 g.check("kernel module API and build", k["ok"] and k["api"] == m["kernel_api"] and k["build"] == m["build_id"], str(k))
-g.check("firmware validated (3.74)", k["fw_validated"], k["fw"])
+g.check("touch validated (SceTouch NID)", k["fw_validated"], f'SceTouch {k.get("scetouch_nid")}, fw reported {k["fw"]}')
 ldr = h.get("loader") or {}
 g.check("loader committed", ldr.get("pending") == "-" and ldr.get("booted") == ldr.get("active"), str(ldr))
 g.check("healthy (both listeners, 60 s)", h["health"]["healthy"], str(h["health"]))

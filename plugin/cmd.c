@@ -652,13 +652,14 @@ static void touch(Sess *s, char *arg, int swipe) {
   if (x0 > 959 || x1 > 959 || y0 > 543 || y1 > 543) { sess_reply(s, "ERR coordinates are screen pixels 0..959, 0..543"); return; }
   if (move > 10000 || hold > 60000 || pre > 5000) { sess_reply(s, "ERR duration too long"); return; }
   if (!touch_enabled()) {
-    sess_reply(s, "ERR E_UNVALIDATED touch injection is validated on firmware 3.74 only (this is 0x%08x); "
-                  "create ux0:data/vwagent/allow_unvalidated on the console to override", g_kinfo.fw);
+    sess_reply(s, "ERR E_UNVALIDATED touch injection is validated for SceTouch NID 0x%08x only (this is 0x%08x); "
+                  "create ux0:data/vwagent/allow_unvalidated on the console to override",
+               VWA_SCETOUCH_NID_VALIDATED, g_kinfo.scetouch_nid);
     return;
   }
   unsigned int ph = (back ? 1 : 0) | (hold << 8) | (g_allow_unvalidated ? VWA_TOUCH_ALLOW_UNVALIDATED : 0);
   int r = vwaKTouch(ph, (x0 * 2) | ((y0 * 2) << 16), (x1 * 2) | ((y1 * 2) << 16), move | (pre << 16));
-  if (r == VWA_KERR_UNVALIDATED) { sess_reply(s, "ERR E_UNVALIDATED touch injection refused by the kernel module on this firmware"); return; }
+  if (r == VWA_KERR_UNVALIDATED) { sess_reply(s, "ERR E_UNVALIDATED touch injection refused by the kernel module (SceTouch build not validated)"); return; }
   if (r <= 0) { sess_reply(s, "ERR no SceTouch hook installed (0x%08x)", r); return; }
   sceKernelDelayThread((pre + move + hold + 60) * 1000);   /* reply after the finger lifts */
   sess_reply(s, "OK %s (%u,%u)->(%u,%u) %u+%u+%ums hooks=0x%x", back ? "back" : "front", (unsigned)x0, (unsigned)y0,

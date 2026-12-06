@@ -372,7 +372,7 @@ class Console:
                 "nonce": secrets.token_hex(16), "uptime_ms": 1000,
                 "auth": {"anon": "all", "session": "all", "authed": False, "store": "legacy"},
                 "kernel": {"api": a["api"] if a["kernel_ok"] else 0, "ok": a["kernel_ok"], "build": a["kernel_build"] or "",
-                           "fw": "0x03740011", "fw_validated": True},
+                           "fw": "0x03740011", "fw_validated": True, "scetouch_nid": "0xcac035de"},
                 "loader": self.ldr_info(),
                 "health": {"healthy": time.monotonic() >= a["healthy_at"], "ftp": True, "cmd": True},
                 "caps": {"capture": {"v": 2, "enabled": a["kernel_ok"], "roi": True}, "ownership": True}}

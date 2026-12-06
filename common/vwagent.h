@@ -8,14 +8,17 @@
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
 #endif
 
-/* Firmware the fw-specific parts (touch driver callback) were validated on: 3.74 only. */
-#define VWA_FW_VALIDATED(fw) (((fw) >> 16) == 0x0374)
+/* The fw-specific part (touch: SceTouch's driver callback and sample layout) was checked against one
+ * SceTouch build, identified by its module NID. The firmware version is not used: HENkaku's version
+ * spoofing changes what ksceKernelGetSystemSwVersion reports (the test console is 3.65 reporting 3.74). */
+#define VWA_SCETOUCH_NID_VALIDATED 0xCAC035DEu    /* SceTouch of fw 3.65: module info in its code segment, test console 2026-12-06 */
+#define VWA_TOUCH_VALIDATED(scetouch_nid) ((scetouch_nid) == VWA_SCETOUCH_NID_VALIDATED)
 
 /* Kernel error codes (negative, outside the SCE facility ranges the plugin passes through). */
 #define VWA_KERR_NOFB        ((int)0x80F70001)   /* no framebuffer on the primary head */
 #define VWA_KERR_GEOMETRY    ((int)0x80F70002)   /* width/height/pitch/request out of range */
 #define VWA_KERR_CHANGED     ((int)0x80F70003)   /* VWA_FB_EXPECT: owner/geometry differs from the expectation */
-#define VWA_KERR_UNVALIDATED ((int)0x80F70004)   /* fw-specific feature on an unvalidated firmware */
+#define VWA_KERR_UNVALIDATED ((int)0x80F70004)   /* fw-specific feature on an unvalidated SceTouch build */
 #define VWA_KERR_ARGS        ((int)0x80F70005)
 
 typedef struct VwaFbInfo {
@@ -44,9 +47,9 @@ typedef struct VwaKInfo {
   unsigned int api;
   char version[16];
   char build[32];
-  unsigned int fw;              /* ksceKernelGetSystemSwVersion().version, 0 if unknown */
-  unsigned int fw_validated;    /* VWA_FW_VALIDATED(fw) */
-  unsigned int scetouch_nid;    /* module NID of SceTouch (evidence for touch validation), 0 if unknown */
+  unsigned int fw;              /* ksceKernelGetSystemSwVersion().version (reported, may be spoofed), 0 if unknown */
+  unsigned int fw_validated;    /* touch validated: VWA_TOUCH_VALIDATED(scetouch_nid) (name kept for API 7) */
+  unsigned int scetouch_nid;    /* module NID of SceTouch, 0 if unknown */
   int touch_cb;                 /* driver callback: 0 not tried yet, 1 registered, <0 error */
   unsigned int touch_gen;       /* generation of the current gesture, 0 none */
   unsigned int touch_sweeps;    /* gestures expired by vwaKTouchSweep */
@@ -78,7 +81,7 @@ int vwaKCtrlStatus(unsigned int *out7);
  * panel units, front is 1920x1088) over move_ms (low 16 bits of move_pre), after resting pre_ms
  * (move_pre >> 16) on xy0, stay hold_ms ((port_hold >> 8) & 0xFFFF), then lift.
  * port_hold == 0xFFFFFFFF lifts at once. Bit 30 (VWA_TOUCH_ALLOW_UNVALIDATED) allows the driver
- * callback on a firmware other than 3.74 (otherwise VWA_KERR_UNVALIDATED).
+ * callback with a SceTouch other than VWA_SCETOUCH_NID_VALIDATED (otherwise VWA_KERR_UNVALIDATED).
  * Installs the SceTouch hooks on first use; returns their mask (>0), or <0. */
 int vwaKTouch(unsigned int port_hold, unsigned int xy0, unsigned int xy1, unsigned int move_pre);
 #define VWA_TOUCH_ALLOW_UNVALIDATED (1u << 30)

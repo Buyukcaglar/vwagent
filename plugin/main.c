@@ -181,10 +181,11 @@ static int main_thread(SceSize args, void *argp) {
   memset(&g_kinfo, 0, sizeof(g_kinfo));
   g_kinfo.size = sizeof(g_kinfo);
   if (kernel_ok && vwaKInfo(&g_kinfo) < 0) memset(&g_kinfo, 0, sizeof(g_kinfo));
-  alog("kernel module api %d (%s), build %s, fw 0x%08x (%s)", kv, kernel_ok ? "ok" : "MISMATCH or missing: screenshot/input off",
-       kernel_ok ? g_kinfo.build : "-", g_kinfo.fw, g_kinfo.fw_validated ? "validated" : "NOT validated: touch off");
+  alog("kernel module api %d (%s), build %s, fw 0x%08x (reported), SceTouch NID 0x%08x (%s)", kv,
+       kernel_ok ? "ok" : "MISMATCH or missing: screenshot/input off", kernel_ok ? g_kinfo.build : "-", g_kinfo.fw,
+       g_kinfo.scetouch_nid, g_kinfo.fw_validated ? "validated" : "NOT validated: touch off");
   g_allow_unvalidated = flag_exists("allow_unvalidated");
-  if (g_allow_unvalidated) alog("allow_unvalidated present: touch injection allowed on this firmware");
+  if (g_allow_unvalidated) alog("allow_unvalidated present: touch injection allowed with this SceTouch build");
   VwaLdrInfo li;
   memset(&li, 0, sizeof(li));
   li.size = sizeof(li);

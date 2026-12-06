@@ -50,6 +50,19 @@ static unsigned int fw_get(void) {
   return fw_version;
 }
 
+/* SceTouch's module NID, looked up on first use; touch injection is validated for one build only */
+static unsigned int scetouch_nid, scetouch_known;
+static unsigned int scetouch_nid_get(void) {
+  if (!scetouch_known) {
+    tai_module_info_t mi;
+    __builtin_memset(&mi, 0, sizeof(mi));
+    mi.size = sizeof(mi);
+    if (taiGetModuleInfoForKernel(KERNEL_PID, "SceTouch", &mi) >= 0) scetouch_nid = mi.module_nid;
+    scetouch_known = 1;
+  }
+  return scetouch_nid;
+}
+
 /* ---------------- framebuffer ---------------- */
 static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) {
   int head = ksceDisplayGetPrimaryHead();
@@ -311,7 +324,7 @@ static VwaGestureState gst;
 static unsigned int t_id;          /* writer only */
 
 /* All take (port, SceTouchData *data, nBufs 1..64[, region]) and copy ret * 144 bytes to data:
- * verified in SceTouch's code (disassembly of the fw 3.74 module). SceShell (lock screen, home screen)
+ * verified in SceTouch's code (disassembly of the module on the test console, fw 3.65 reporting 3.74). SceShell (lock screen, home screen)
  * reads through the Region variants. */
 static const unsigned int TOUCH_NIDS[] = {
   0xFF082DF0, /* sceTouchPeek */          0x169A1D58, /* sceTouchRead */
@@ -328,7 +341,7 @@ static volatile int t_last_ret;
 /* ---- driver-level injection (preferred) ----
  * SceTouch's sampling loop calls the Remote Play ("ctrlp") callback for each panel, cb(0, front) then
  * cb(1, back), with the freshly built kernel sample (SceTouchData layout, panel units) before it is
- * stored and processed (fw 3.74 SceTouch). A finger written there is a real touch to the whole system:
+ * stored and processed (SceTouch VWA_SCETOUCH_NID_VALIDATED). A finger written there is a real touch to the whole system:
  * the shell's activity / wake handling sees it too. The user-level rewrite below is not enough for the
  * lock screen, which ignores samples it was not woken by.
  * The callback cannot be unset (NULL is refused); it stays for the life of the module (= boot).
@@ -491,7 +504,7 @@ int vwaKTouch(unsigned int port_hold, unsigned int xy0, unsigned int xy1, unsign
     ret = touch_ok;
     goto out;
   }
-  if (!VWA_FW_VALIDATED(fw_get()) && !(port_hold & VWA_TOUCH_ALLOW_UNVALIDATED)) { ret = VWA_KERR_UNVALIDATED; goto out; }
+  if (!VWA_TOUCH_VALIDATED(scetouch_nid_get()) && !(port_hold & VWA_TOUCH_ALLOW_UNVALIDATED)) { ret = VWA_KERR_UNVALIDATED; goto out; }
   if (!touch_installed) {
     touch_installed = 1;
     ctrlp_install();
@@ -572,11 +585,8 @@ int vwaKInfo(VwaKInfo *uout) {
   for (unsigned int i = 0; v[i] && i < sizeof(o.version) - 1; i++) o.version[i] = v[i];
   for (unsigned int i = 0; b[i] && i < sizeof(o.build) - 1; i++) o.build[i] = b[i];
   o.fw = fw_get();
-  o.fw_validated = VWA_FW_VALIDATED(o.fw) ? 1 : 0;
-  tai_module_info_t mi;
-  __builtin_memset(&mi, 0, sizeof(mi));
-  mi.size = sizeof(mi);
-  if (taiGetModuleInfoForKernel(KERNEL_PID, "SceTouch", &mi) >= 0) o.scetouch_nid = mi.module_nid;
+  o.scetouch_nid = scetouch_nid_get();
+  o.fw_validated = VWA_TOUCH_VALIDATED(o.scetouch_nid) ? 1 : 0;
   o.touch_cb = ctrlp_ok;
   o.touch_gen = vg_active(&gst);
   o.touch_sweeps = gst.sweeps;

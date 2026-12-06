@@ -47,9 +47,11 @@ validation. What of it is validated on hardware and what is not yet is listed in
 
 - A PS Vita / PS TV with HENkaku Ensō (or HENkaku) and taiHEN, so that kernel plugins (`*KERNEL`) and
   SceShell plugins (`*main`) in `ur0:tai/config.txt` are loaded at boot.
-- Firmware: developed and tested on **3.74** only. The touch driver details the kernel module relies on
-  (the order of `ksceTouchSetCtrlpCallback` calls, the layout of touch samples) were checked against the
-  3.74 `SceTouch` module. Other HENkaku firmware versions may work but have not been tried.
+- Firmware: developed and tested on one console running **3.65** (HENkaku Ensō) with HENkaku's version
+  spoofing set to 3.74, so it reports 3.74 (until 2026-12-06 this README called it a 3.74 console). The
+  touch driver details the kernel module relies on (the order of `ksceTouchSetCtrlpCallback` calls, the
+  layout of touch samples) were checked against that console's `SceTouch` module, i.e. 3.65's. Other
+  firmware versions may work but have not been tried.
 - Wi-Fi on the same LAN as the PC.
 - For the first install through `install.py install`: VitaShell with its FTP server running (port 1337).
   Otherwise any way of copying files to `ur0:tai/` works.
@@ -129,7 +131,7 @@ links against it, so the plugin calls them like ordinary functions:
 | syscall | used by | does |
 |---|---|---|
 | `vwaKApiVersion()` | start-up, `state` | Returns `VWA_KERNEL_API` (7). The plugin only uses the kernel module if this matches its own value. |
-| `vwaKInfo(info)` | start-up, `hello` | API, version, build id, firmware (`ksceKernelGetSystemSwVersion`), whether it is validated (3.74), SceTouch NID, touch callback and expiry counters. |
+| `vwaKInfo(info)` | start-up, `hello` | API, version, build id, firmware (`ksceKernelGetSystemSwVersion`), whether it is validated (reported version 3.74, see below), SceTouch NID, touch callback and expiry counters. |
 | `vwaKFbReadEx(req, dst, cap, used)` | `capture`, `screenshot` | Reads a region (x0, y0, cols, rows) of the on-screen framebuffer. With `VWA_FB_EXPECT` set, refuses (`VWA_KERR_CHANGED`) if the owner pid, size, pitch or format differ from the expected ones, so a capture never mixes two owners or geometries. Reports the base and vblank of the buffer it read. |
 | `vwaKTouchSweep()` | `vwa_awake` | Expires finished gestures/holds using the 64-bit clock (see AG01 below). |
 | `vwaKFbInfo(info)` | `state`, `screenshot` | Describes the on-screen framebuffer of the primary display head: owner pid, width, height, pitch, pixel format, vblank count. |
@@ -170,7 +172,7 @@ time with wrap-safe unsigned arithmetic, and when the gesture is over (plus 1 s 
 compare-and-swap on the generation it read, so an expiring old gesture can never cancel a newer one that
 replaced it in between. The keep-awake thread also sweeps every 2 s on the 64-bit clock, so a gesture
 cannot come back when the 32-bit clock wraps (every 71 min 35 s) even if no touch sample was taken.
-Touch injection is refused on firmware other than 3.74 unless `ux0:data/vwagent/allow_unvalidated` exists.
+Touch injection is refused when the reported firmware is not 3.74 unless `ux0:data/vwagent/allow_unvalidated` exists.
 
 **Kernel module lifetime.** `module_stop` refuses to stop: the plugin imports its syscalls, so the
 module stays loaded until reboot.
@@ -425,7 +427,7 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `press` | `BUTTONS [ms]` | `OK 0x<mask> <ms>ms hooks=0x<hooks>` | Holds the buttons for `ms` (default 120, 1..60000, raised to at least 20) and replies 50 ms after release. A value above 60000 is an error. |
 | `hold` | `BUTTONS [ms]` | same as `press` | Same as `press` but replies at once. A later `press`/`hold` replaces the current one. |
 | `release` | | `OK released` | Ends a `hold` early. |
-| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. On firmware other than 3.74: `ERR E_UNVALIDATED` (see [Capabilities and firmware](#capabilities-and-firmware)). |
+| `touch` | `X Y [ms] [back]` | `OK front (X,Y)->(X,Y) 0+0+<ms>ms hooks=0x<hooks>` | Tap at screen pixel X (0..959), Y (0..543); finger down for `ms` (default 100, max 60000). `back` uses the rear panel. Replies after the finger lifts. When the reported firmware is not 3.74: `ERR E_UNVALIDATED` (see [Capabilities and firmware](#capabilities-and-firmware)). |
 | `swipe` | `X0 Y0 X1 Y1 [ms] [hold] [pre] [back]` | `OK front (X0,Y0)->(X1,Y1) <pre>+<ms>+<hold>ms hooks=0x<hooks>` | Finger rests `pre` ms (default 150, max 5000) on the start point, moves to the end point over `ms` (default 300, max 10000), stays `hold` ms (default 50, max 60000), lifts. See the timing note below. |
 | `screen` | `on` \| `off` | `OK 0x<ret>` | `off`: `scePowerRequestDisplayOff`. Anything else (or nothing): `scePowerRequestDisplayOn`. Error: `ERR 0x<code>`. |
 | `screen hold` | `[SECONDS]` | `OK <seconds left>` | Screen-on lease: turns the screen on and keeps it on for at least SECONDS (max 3600). Leases only extend: the screen stays on until the latest one expires, and no client can end another's. While a lease runs, every command extends it to at least 120 s from then. Without SECONDS, returns the seconds left. See [Power policy](#power-policy). |
@@ -691,9 +693,12 @@ secret itself crosses the network once, in the `pair` reply. HMAC-SHA256 is impl
  "ids":{"entries":64,"clients":16},"ownership":true,"measure":true,"auth":"hmac-sha256"}
 ```
 
-**Only firmware 3.74 is validated.** The kernel module reads the firmware version; on any other version
-touch injection is refused (`E_UNVALIDATED`, in the plugin and again in the kernel module) because it
-depends on 3.74's SceTouch internals. Creating `ux0:data/vwagent/allow_unvalidated` on the console lifts
+**Only the tested console is validated.** The kernel module reads the reported firmware version
+(`ksceKernelGetSystemSwVersion`); unless it is 3.74, touch injection is refused (`E_UNVALIDATED`, in the
+plugin and again in the kernel module) because it depends on SceTouch internals. That console is really
+3.65 and reports 3.74 through HENkaku's version spoofing, so the check matches it only because of the
+spoofing: a 3.65 console without spoofing is refused, and a real 3.74 console is accepted although its
+SceTouch has not been checked. Gating on the SceTouch module NID instead is an open follow-up. Creating `ux0:data/vwagent/allow_unvalidated` on the console lifts
 this at your own risk. Captures and buttons use documented exports and stay on, reported with
 `validated:false`.
 
@@ -908,7 +913,7 @@ Quirks:
 | `ux0:data/vwagent/auth/keys.txt` | credential store (never reachable over FTP) |
 | `ux0:data/vwagent/auth_reset` | create it to reset access control at the next start |
 | `ux0:data/vwagent/auth.reset<N>/` | credential stores moved aside by a reset |
-| `ux0:data/vwagent/allow_unvalidated` | allow touch injection on firmware other than 3.74 |
+| `ux0:data/vwagent/allow_unvalidated` | allow touch injection when the reported firmware is not 3.74 |
 | `ux0:data/vwagent/log.txt` | agent log; each line is stamped with seconds since boot (`[  183.402] ...`). Rotated to `log.old.txt` at 512 KiB. |
 | `ux0:data/vwagent/disabled` | if present, the plugin stays dormant |
 | `ux0:data/vwagent/starts` | count of starts that did not reach 60 s |

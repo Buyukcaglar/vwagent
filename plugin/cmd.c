@@ -296,13 +296,29 @@ static const char *fb_err_name(int r) {
 
 /* legacy "screenshot": a failure after the header closes the connection (the client sees a short payload),
  * never zero-filled rows */
+/* Strip buffer for framebuffer reads: as many whole rows as fit in 64 KiB, fewer when SceShell's tight memory
+ * partition cannot supply that (hardware 2026-12-06: a 68 KiB block was refused while another session's capture
+ * held a small one, so unlock's lock-screen check failed with "out of memory"). Halves down to one row; only if
+ * even that fails is the request refused. Never more rows than the request has (max_rows): a small region needs
+ * only its own size. *rows receives the rows that fit; extra bytes are appended. */
+static char *strip_alloc(SceUID *uid, unsigned int row_bytes, unsigned int max_rows, unsigned int extra, unsigned int *rows) {
+  unsigned int n = (64 * 1024) / row_bytes;
+  if (n > max_rows) n = max_rows;
+  if (!n) n = 1;
+  for (;;) {
+    char *p = block_alloc(uid, n * row_bytes + extra);
+    if (p || n == 1) { *rows = n; return p; }
+    n /= 2;
+  }
+}
+
 static void h_screenshot(Sess *s, char *arg) {
   VwaFbInfo fi;
   if (fb_info(&fi) < 0) { sess_reply(s, "ERR no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
   if (!fi.width || !fi.height || fi.width > 4096 || fi.height > 4096) { sess_reply(s, "ERR bad framebuffer size"); return; }
   SceUID uid;
-  unsigned int row = fi.width * 4, strip = (64 * 1024) / row;
-  char *buf = block_alloc(&uid, strip * row);
+  unsigned int row = fi.width * 4, strip;
+  char *buf = strip_alloc(&uid, row, fi.height, 0, &strip);
   if (!buf) { sess_reply(s, "ERR out of memory"); return; }
   FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat};
   char tid[32];
@@ -362,10 +378,9 @@ static void h_capture(Sess *s, char *arg) {
   uint32_t ow = (w + step - 1) / step, oh = (h + step - 1) / step, orow = ow * 4;
   uint32_t total = orow * oh;
   /* strip buffer: whole ROI rows (step 1) or one ROI row at a time (step > 1) + an output row */
-  uint32_t rows_per = step == 1 ? (64 * 1024) / (w * 4) : 1;
-  if (!rows_per) rows_per = 1;
+  uint32_t rows_per = 1;
   SceUID uid;
-  char *buf = block_alloc(&uid, rows_per * w * 4 + orow);
+  char *buf = step == 1 ? strip_alloc(&uid, w * 4, h, orow, &rows_per) : block_alloc(&uid, w * 4 + orow);
   if (!buf) { sess_reply(s, "ERR out of memory"); return; }
   char *obuf = buf + rows_per * w * 4;
   FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat};

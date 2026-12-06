@@ -23,6 +23,8 @@ stats = {"captures": 0, "explicit_errors": 0, "oom": 0, "zero": 0, "zero_display
          "unlock_retries": 0}
 stop = threading.Event()
 display_off = threading.Event()     # set from "screen off" until 1 s after "screen on"
+marks = {"t0": time.monotonic(), "screen_on": None, "phase": "start"}
+zero_frames = []                    # the first 30 all-zero frames: when, whose framebuffer, which phase
 
 
 def observer():
@@ -33,7 +35,14 @@ def observer():
             stats["captures"] += 1
             stats["mixed"] += bool(end.get("mixed"))
             if not any(data):
-                stats["zero_display_off" if off or display_off.is_set() else "zero"] += 1
+                key = "zero_display_off" if off or display_off.is_set() else "zero"
+                stats[key] += 1
+                if len(zero_frames) < 30:
+                    son = marks["screen_on"]
+                    zero_frames.append({"kind": key, "t": round(time.monotonic() - marks["t0"], 2), "phase": marks["phase"],
+                                        "since_screen_on": round(time.monotonic() - son, 2) if son else None,
+                                        "fg": info.get("foreground"), "pid": info.get("pid"), "w": info.get("w"),
+                                        "base": info.get("base"), "vblank": info.get("vblank"), "mixed": end.get("mixed")})
         except vwa.CaptureError as e:
             k = "oom" if "out of memory" in str(e) else "explicit_errors" if "E_" in str(e) else "short"
             stats[k] += 1
@@ -58,24 +67,32 @@ with a.control("hwgate-transitions", ttl=120), a.screen_on_lease(120):
     t.start()
     for r in range(rounds):
         try:
+            marks["phase"] = f"r{r} launch"
             a.launch(title, wait=30)
             a.wait_foreground(title, 30)
             g.check(f"round {r}: launch confirmed", True)
+            marks["phase"] = f"r{r} close"
             a.close(title, wait=20)
             g.check(f"round {r}: close confirmed", title not in a.running())
             display_off.set()
+            marks["phase"] = f"r{r} screen off"
             a.raw("screen off")
             time.sleep(2)
             a.raw("screen on")
+            marks["screen_on"], marks["phase"] = time.monotonic(), f"r{r} screen on"
             time.sleep(1)
             display_off.clear()
             time.sleep(1)
+            marks["phase"] = f"r{r} unlock"
             unlock_retrying()   # screen off engages the lock screen: launches behind it never reach the foreground
         except vwa.AgentError as e:
             g.check(f"round {r}", False, repr(e))
     stop.set()
     t.join(30)
 g.data["stats"] = stats
+g.data["zero_frames"] = zero_frames
+for z in zero_frames[:10]:
+    g.note(f"zero frame: {z}")
 g.check("no silently short capture", stats["short"] == 0, str(stats))
 g.check("no all-zero full capture while the display is on", stats["zero"] == 0, str(stats))
 sys.exit(g.finish())

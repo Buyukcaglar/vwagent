@@ -130,13 +130,15 @@ links against it, so the plugin calls them like ordinary functions:
 
 | syscall | used by | does |
 |---|---|---|
-| `vwaKApiVersion()` | start-up, `state` | Returns `VWA_KERNEL_API` (7). The plugin only uses the kernel module if this matches its own value. |
+| `vwaKApiVersion()` | start-up, `state` | Returns `VWA_KERNEL_API` (11). The plugin only uses the kernel module if this matches its own value. |
 | `vwaKInfo(info)` | start-up, `hello` | API, version, build id, firmware (`ksceKernelGetSystemSwVersion`), SceTouch NID and whether it is the validated one (see below), touch callback and expiry counters. |
-| `vwaKFbReadEx(req, dst, cap, used)` | `capture`, `screenshot` | Reads a region (x0, y0, cols, rows) of the on-screen framebuffer. With `VWA_FB_EXPECT` set, refuses (`VWA_KERR_CHANGED`) if the owner pid, size, pitch or format differ from the expected ones, so a capture never mixes two owners or geometries. Reports the base and vblank of the buffer it read. |
+| `vwaKFbReadEx(req, dst, cap, used)` | `capture`, `screenshot` | Reads a region (x0, y0, cols, rows) of the on-screen framebuffer. With `VWA_FB_EXPECT` set, refuses (`VWA_KERR_CHANGED`) if the owner pid, size, pitch or format differ from the expected ones, so a capture never mixes two owners or geometries. Reports the base and vblank of the buffer it read. `layer` (API 10/11) picks the display layer: `AUTO` (the app's if there is one, else SceShell's), `APP`, `SHELL`, or `TOP` (API 11): the app's layer with SceShell's blended over it by its alpha, in the kernel's own buffers; the used info then names the overlay (`ovl_pid`, `ovl_vblank`, `ovl_pixels`). |
 | `vwaKTouchSweep()` | `vwa_awake` | Expires finished gestures/holds using the 64-bit clock (see AG01 below). |
 | `vwaKFbInfo(info)` | `state`, `screenshot` | Describes the on-screen framebuffer of the primary display head: owner pid, width, height, pitch, pixel format, vblank count. |
 | `vwaKFbRead(y0_rows, width, dst, size)` | `screenshot` | Copies rows of the on-screen framebuffer (tightly packed, `width*4` bytes per row) to the caller, in strips of up to 64 KiB. Copies from the owner process with `ksceKernelCopyFromUserProc`, falling back to mapping the strip with `ksceKernelProcUserMap`. |
-| `vwaKSetButtons(mask, ms)` | `press`, `hold`, `release` | Holds the buttons for up to 60 s. Installs the SceCtrl hooks on first use. Returns the mask of hooks installed. |
+| `vwaKSetButtons(mask, ms)` | `press`, `hold`, `release` | Holds the buttons for up to 60 s. Installs the SceCtrl hooks on first use. Returns the mask of hooks installed. Since API 10 a press also reports user activity (`ksceKernelPowerTick(DEFAULT)`), like `vwaKTouch`, so an app driven only by injected input is not auto-suspended. |
+| `vwaKFbDiag(d)` | `fbdiag`, `state`, `close` | (API 8) Every view of the display state: SceDisplay's layers (pid -1 and per process, index 0/1) and whether given processes exist; (API 9) their process status. |
+| `vwaKKillProcess(pid)` | `close` | (API 9) Ends an app process AppMgr no longer lists (an auto-suspended app). Refuses the kernel, SceShell and missing processes. |
 | `vwaKCtrlStatus(out7)` | `diag`, screenshot errors | Button-hook status and the last framebuffer capture errors. |
 | `vwaKTouch(port_hold, xy0, xy1, move_pre)` | `touch`, `swipe` | Starts a synthetic one-finger gesture. Installs the touch hooks and the driver callback on first use. Returns the mask of user-level touch hooks installed. |
 | `vwaKTouchStatus(out15)` | `touchdiag` | Touch hook and driver-callback counters. |
@@ -410,7 +412,7 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `stats` | | `OK <JSON>` | Counters for overhead measurements: sessions, lines, bytes in/out per server, CPU time (`runClocks`) of the agent's threads and of finished sessions, keep-awake ticks, gesture sweeps, log lines written/deferred/dropped and file writes, request-id table and ownership counters. |
 | `req` | `NONCE.SEQ` | `OK {"id","state","boot_id"[,"reply"]}` | Outcome of an earlier request: `done` (with the stored reply line), `running`, `never-seen`, `evicted`, `unknown-client`. Read-only. |
 | `own` | `[status]` \| `acquire HOLDER [TTL]` \| `use TOKEN` \| `renew TOKEN [TTL]` \| `release TOKEN` \| `break` | see [Ownership](#ownership) | Exclusive run/control ownership. |
-| `capture` | `[X Y W H] [step N]` | `OK <nbytes> <JSON>` + pixels + `END ...` | Region capture with consistency checks. See [capture](#capture). |
+| `capture` | `[X Y W H] [step N] [layer top\|app\|shell\|auto]` | `OK <nbytes> <JSON>` + pixels + `END ...` | Region capture with consistency checks. See [capture](#capture). |
 | `measure` | `[on \| off \| status]` | `OK ...` | Measurement mode: log lines go to an 8 KiB RAM buffer instead of the memory card (written when the mode ends; overflow is counted as dropped). `on`/`off` need control scope and ownership. |
 | `update` | `[status]` \| `stage a\|b KSIZE:KCRC USIZE:UCRC` \| `commit` \| `rollback` | `OK <JSON>` | Talks to the A/B loader. `stage` makes the loader re-check the slot's files on the card. Maintenance scope + ownership. See [Update design](#update-design). |
 | `pair` | `ID SCOPES [LABEL]` | `OK {"id","scopes","secret"}` | Creates a key (maintenance scope). The secret is shown once and never stored for replay. |
@@ -422,7 +424,7 @@ You can try it with any line-based TCP client, for example `nc <vita-ip> 1339`.
 | `state` | | `OK <JSON>` | See [state](#state). |
 | `screenshot` | | `OK <nbytes> <JSON>` + pixels | See [screenshot](#screenshot). |
 | `launch` | `TITLEID [keep]` | `OK launched <TITLEID>` | Title ID must be 9 characters A-Z/0-9 (made upper case). Without `keep`, all other running apps are closed first (`sceAppMgrDestroyOtherApp`, then 0.8 s wait). Launches with `sceAppMgrLaunchAppByUri` on `psgm:play?titleid=<TITLEID>`, first with flags `0xFFFFF`, then `0x20000`. Error: `ERR launch 0x<code>`. Replies once the launch was requested, not when the app is up (`Agent.launch` waits until it is running). |
-| `close` | `[TITLEID]` | `OK closed` | With a title ID: `sceAppMgrDestroyAppByName`. Without: closes all apps (`sceAppMgrDestroyOtherApp`). Error: `ERR close 0x<code>`. Replies before the app is gone. |
+| `close` | `[TITLEID]` | `OK closed` | With a title ID: `sceAppMgrDestroyAppByName`. Without: closes all apps (`sceAppMgrDestroyOtherApp`). Error: `ERR close 0x<code>`. With kernel API 8 it waits up to 10 s for the process to exit (`OK closed (pid .. still exiting after 10 s)` otherwise); with API 9 it also ends auto-suspended apps (`OK closed (ended suspended TITLE)`). |
 | `uri` | `<uri>` | `OK 0x<ret>` | `sceAppMgrLaunchAppByUri(<uri>)`, flags `0xFFFFF`, then `0x20000`. Error: `ERR 0x<code>`. |
 | `press` | `BUTTONS [ms]` | `OK 0x<mask> <ms>ms hooks=0x<hooks>` | Holds the buttons for `ms` (default 120, 1..60000, raised to at least 20) and replies 50 ms after release. A value above 60000 is an error. |
 | `hold` | `BUTTONS [ms]` | same as `press` | Same as `press` but replies at once. A later `press`/`hold` replaces the current one. |
@@ -479,6 +481,8 @@ Example (formatted):
   "foreground": "main",
   "fb": {"pid": 65581, "w": 960, "h": 544, "pitch": 960, "format": 0, "vblank": 10802},
   "apps": [{"titleid": "VITASHELL", "pid": 65803, "appid": 1}],
+  "foreground_state": "app",
+  "suspended": [],
   "ux0": {"free": 21474836480, "total": 31914983424},
   "ftp_sessions": 0,
   "cmd_sessions": 1,
@@ -487,6 +491,13 @@ Example (formatted):
   "owner": {"held": false, "gen": 0}
 }
 ```
+
+`foreground_state`: `home` (SceShell on screen), `app` (an app AppMgr lists), `crashed` (the app layer is held
+by an app AppMgr already dropped: it crashed and its crash dialog is up; `vwa.py close` touches the dialog's
+OK, injected buttons do not reach it), `suspended` (kernel API 9: SceShell on screen, but an app AppMgr no
+longer lists still has its process: the system suspended it after a few minutes without user activity; it is
+listed in `suspended` and `close` ends it), `unknown` (no framebuffer). Only apps the agent saw in an earlier
+`state` or `fbdiag` (the 4 most recent) can be reported as suspended.
 
 | field | meaning |
 |---|---|
@@ -515,7 +526,9 @@ Reply header: `OK <nbytes> {"w":960,"h":544,"format":0,"foreground":"main","vbla
 `nbytes` = `w * h * 4` bytes: rows top to bottom, `w * 4` bytes each with no padding. With pixel format 0
 (`SCE_DISPLAY_PIXELFORMAT_A8B8G8R8`) the bytes of each pixel are R, G, B, A; the alpha byte is often 0.
 
-The screenshot is whatever framebuffer the display is currently showing, from any process. The first
+The screenshot is what the display shows: with kernel API 11 the app's layer with SceShell's layer (its
+dialogs, notifications and menus) blended over it, or SceShell's alone on the home screen; the header then
+has `"overlay_pid"` (SceShell's pid, 0 without an overlay). Older kernels give the app's layer only. The first
 64 KiB strip is read before the header is sent, so a failure gives an `ERR` line instead of a header:
 `ERR no framebuffer (kernel module ok|missing)`, `ERR bad framebuffer size`, `ERR out of memory`, or
 `ERR framebuffer read 0x<ret> E_... (probe .. map .. row .. out ..)`. Every strip is read with the owner
@@ -525,14 +538,28 @@ strips instead. `capture` reports such failures in-band.
 
 ### capture
 
-`capture [X Y W H] [step N]`: the region (default: the whole screen) of the framebuffer on screen, every
+`capture [X Y W H] [step N] [layer L]`: the region (default: the whole screen) of the display, every
 `N`th pixel and row (`N` 1..16). The region must lie inside the framebuffer (`ERR E_REGION` otherwise).
 
+Layers (kernel API 11; older kernels only `auto`): the display shows two layers, the app's framebuffer and
+SceShell's on top of it. While an app runs, SceShell's layer is fully transparent unless SceShell draws
+something over the app: the crash dialog, notifications, the quick menu (seen on the console 2026-12-07: alpha
+255 for the dialog, 77 for the dimming wash around it). `top` (the default) is what the display shows:
+SceShell's layer blended over the app's by its alpha (straight alpha), or SceShell's layer alone on the home
+screen. `app` and `shell` read one layer as it is; `auto` is the pre-API-10 view (the app's layer if there is
+one, else SceShell's), which misses SceShell's dialogs over an app. `top` reads both layers, so a full-screen
+capture with an app in front takes about 1.5 s instead of 1 s.
+
 ```
-OK <nbytes> {"w","h","x","y","rw","rh","step","ow","oh","format","pid","pitch","foreground","vblank","base"}
+OK <nbytes> {"w","h","x","y","rw","rh","step","ow","oh","format","pid","pitch","foreground","vblank","base",
+             "layer","overlay_pid"}
 <nbytes = ow*oh*4 bytes>
-END {"ok":true,"strips","vblank_first","vblank_last","flips","mixed"}
+END {"ok":true,"strips","vblank_first","vblank_last","flips","mixed","overlay_pixels","overlay_vblank":[first,last]}
 ```
+
+`pid`, `foreground` and the consistency checks refer to the base layer (the app's, for `top` with an app in
+front); `overlay_pid` is SceShell's when its layer was blended in, `overlay_pixels` the number of pixels
+where it was not fully transparent.
 
 or, when a strip after the first fails (owner or geometry changed, `E_FB_CHANGED`; buffer gone,
 `E_NO_FB`; read error, `E_FB_READ`): the remaining bytes are sent as zeros to keep the framing, followed by
@@ -732,7 +759,7 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | `ping` | prints `pong <version> kernel=<0\|1>` |
 | `hello` / `caps` / `stats` | prints the handshake, capabilities or counters (0.4.0) |
 | `state` | prints the `state` JSON, indented |
-| `capture X Y W H [step] [out.png]` | region capture; prints header, trailer and byte count |
+| `capture X Y W H [step] [out.png] [--layer L]` | region capture (layer `top` by default, see [capture](#capture)); prints header, trailer and byte count |
 | `running` | running title ids |
 | `own ...`, `req ID` | ownership and request lookup, as the server commands |
 | `pair ID SCOPES [LABEL] [--save FILE]`, `keys`, `revoke ID`, `authmode [...]` | access control |
@@ -815,7 +842,7 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 | `retry(exc)` | `(ok, text)` | Explicit re-send of an `OutcomeUnknown` under its original id. |
 | `hello()` / `caps()` / `stats()` / `req(id)` | dict | 0.4.0 handshake, capabilities, counters, request status. |
 | `control(holder=None, ttl=60)` | context manager | Exclusive ownership while the block runs (see [Ownership](#ownership)). `own_acquire()`, `own_release()`, `own_status()` for manual use. |
-| `capture(x, y, w, h, step=1)` | `(header, bytes, end)` | Region capture, validated (header vs payload length, trailer). `CaptureError` otherwise. |
+| `capture(x, y, w, h, step=1, layer=None)` | `(header, bytes, end)` | Region capture, validated (header vs payload length, trailer). `CaptureError` otherwise. `layer`: `top` (the agent's default), `app`, `shell`, `auto`. |
 | `measure(on=None)` | | Measurement mode on/off/status. |
 | `upload(src, remote)` / `download(remote, local)` | stats dict | Streamed transfers: resume after a break (prefix checked with `SITE HASH`), SHA-256 verification (size on 0.3.0), publish by rename (the old file stays if anything fails). `StorageFull` on a full card. |
 | `file_hash(remote)` | hex | SHA-256 computed on the console. |

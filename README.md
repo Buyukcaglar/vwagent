@@ -759,6 +759,7 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | `ping` | prints `pong <version> kernel=<0\|1>` |
 | `hello` / `caps` / `stats` | prints the handshake, capabilities or counters (0.4.0) |
 | `state` | prints the `state` JSON, indented |
+| `dialog [dismiss]` | whether SceShell's message box (crash dialog, "did not power off correctly", ...) is on screen; `dismiss` turns the screen on and presses its OK |
 | `capture X Y W H [step] [out.png] [--layer L]` | region capture (layer `top` by default, see [capture](#capture)); prints header, trailer and byte count |
 | `running` | running title ids |
 | `own ...`, `req ID` | ownership and request lookup, as the server commands |
@@ -842,6 +843,7 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 | `retry(exc)` | `(ok, text)` | Explicit re-send of an `OutcomeUnknown` under its original id. |
 | `hello()` / `caps()` / `stats()` / `req(id)` | dict | 0.4.0 handshake, capabilities, counters, request status. |
 | `control(holder=None, ttl=60)` | context manager | Exclusive ownership while the block runs (see [Ownership](#ownership)). `own_acquire()`, `own_release()`, `own_status()` for manual use. |
+| `system_dialog()` / `dismiss_dialog()` | bool | SceShell's standard message box (a dark panel with OK), which `state` cannot see: detected from 10 sampled pixels; dismissed with a touch on OK after turning the screen on. `unlock()` warns when one is up. |
 | `capture(x, y, w, h, step=1, layer=None)` | `(header, bytes, end)` | Region capture, validated (header vs payload length, trailer). `CaptureError` otherwise. `layer`: `top` (the agent's default), `app`, `shell`, `auto`. |
 | `measure(on=None)` | | Measurement mode on/off/status. |
 | `upload(src, remote)` / `download(remote, local)` | stats dict | Streamed transfers: resume after a break (prefix checked with `SITE HASH`), SHA-256 verification (size on 0.3.0), publish by rename (the old file stays if anything fails). `StorageFull` on a full card. |

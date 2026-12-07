@@ -69,6 +69,19 @@ class Outcomes(unittest.TestCase):
         self.assertEqual({(e["req"], e["index"]) for e in d["fb"]}, {(r, i) for r in (-1, 3, 0x11D83) for i in (0, 1)})
         self.assertEqual(count(self.c, "fbdiag 73091"), 1)
 
+    def test_close_dismisses_the_crash_dialog_of_a_crashed_app(self):
+        self.c = console()
+        a = agent(self.c)
+        a.launch("VWCRASH01")
+        self.c.crash_app("VWCRASH01")
+        st = a.state()
+        self.assertEqual((st["foreground"], st["foreground_state"], st["apps"]), ("VWCRASH01", "crashed", []))
+        self.assertEqual(a.crashed(), "VWCRASH01")
+        self.assertEqual(a.close("VWCRASH01"), "dismissed the crash dialog of VWCRASH01")
+        self.assertIsNone(a.crashed())
+        self.assertEqual(count(self.c, "touch 480 437"), 1)
+        self.assertEqual(count(self.c, "close"), 0)
+
     def test_lost_error_reply_is_confirmed_failure(self):
         self.c = console()
         a = agent(self.c)

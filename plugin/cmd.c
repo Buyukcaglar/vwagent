@@ -190,7 +190,8 @@ static void h_state(Sess *s, char *arg) {
          __atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED), (unsigned)lease_left_s(&g_lease, now));
   VwaFbInfo fi;
   char tid[32];
-  if (fb_info(&fi) >= 0) {
+  int have_fb = fb_info(&fi) >= 0, fg_listed = 0;
+  if (have_fb) {
     titleid_of_pid(fi.pid, tid, sizeof(tid));
     jb_add(&j, "\"foreground\":");
     jb_str(&j, tid);
@@ -203,12 +204,18 @@ static void h_state(Sess *s, char *arg) {
   for (int i = 0; i < cnt && i < 16; i++) {
     SceUID pid = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
     seen_pid(pid);
+    if (have_fb && pid == fi.pid) fg_listed = 1;
     titleid_of_pid(pid, tid, sizeof(tid));
     jb_add(&j, "%s{\"titleid\":", i ? "," : "");
     jb_str(&j, tid);
     jb_add(&j, ",\"pid\":%d,\"appid\":%d}", pid, ids[i]);
   }
   jb_add(&j, "],\"apps_ret\":%d,", cnt < 0 ? cnt : 0);
+  /* foreground_state: "home" SceShell's own framebuffer; "app" an app AppMgr lists; "crashed" the app layer is
+   * held by a process AppMgr no longer lists. Seen on the console (VWCRASH01, 2026-12-07): after a crash AppMgr
+   * drops the app at once, but its process and its last frame stay until the crash dialog (drawn by SceShell on
+   * top, not in the capture) is dismissed; injected buttons do not reach that dialog, a touch on its OK does. */
+  jb_add(&j, "\"foreground_state\":\"%s\",", !have_fb ? "unknown" : fi.pid == sceKernelGetProcessId() ? "home" : fg_listed ? "app" : "crashed");
   struct { unsigned long long max, free; unsigned int cluster; void *unk; } df;
   memset(&df, 0, sizeof(df));
   if (sceIoDevctl("ux0:", 0x3001, NULL, 0, &df, sizeof(df)) >= 0)

@@ -122,6 +122,7 @@ class Console:
         self.st = None
         self.lock_screen = False
         self.fg = "main"
+        self.crashed = None   # title of a crashed app whose crash dialog is up (crash_app())
         self.apps = []
         self.health_delay = 0.0
         self.boot_count = 0
@@ -395,8 +396,10 @@ class Console:
         if name == "ping":
             return f"OK pong {a['version']} kernel={int(a['kernel_ok'])}"
         if name == "state":
-            return "OK " + json.dumps({"version": a["version"], "uptime_ms": int((time.monotonic() - self.boot_time) * 1000), "foreground": self.fg,
-                                       "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps]})
+            fg = self.crashed or self.fg
+            fs = "crashed" if self.crashed else "home" if fg == "main" else "app"
+            return "OK " + json.dumps({"version": a["version"], "uptime_ms": int((time.monotonic() - self.boot_time) * 1000), "foreground": fg,
+                                       "foreground_state": fs, "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps]})
         if name == "reboot":
             if p2 and not self._owner_ok(sess):
                 return self._owned()
@@ -421,6 +424,8 @@ class Console:
         if name in ("press", "touch", "swipe", "hold", "release"):
             if p2 and not self._owner_ok(sess):
                 return self._owned()
+            if name == "touch" and arg.split()[:2] == ["480", "437"]:
+                self.crashed = None   # OK of the crash dialog
             return f"OK {name}"
         if name == "screen":
             return "OK 60" if arg.startswith("hold") else "OK 0x00000000"
@@ -522,6 +527,11 @@ class Console:
                                        "procs": [{"pid": p, "titleid": "pid:0x%x" % p, "ret": "0x00000000", "ppid": 3} for p in pids],
                                        "fb": [ent(r, i) for r in [-1, 3] + pids for i in (0, 1)]})
         return f"ERR unknown command '{name}'"
+
+    def crash_app(self, titleid):
+        """The app crashed: AppMgr drops it, its last frame stays on screen under the crash dialog."""
+        self.apps = [t for t in self.apps if t != titleid]
+        self.crashed = titleid
 
     def _owner_ok(self, sess):
         o = self.st.owner

@@ -463,11 +463,37 @@ class Agent:
                 time.sleep(0.3)
         return r
 
+    CRASH_OK_XY = (480, 437)   # OK button of SceShell's "An error has occurred" (C2-12828-1) dialog
+
+    def crashed(self, st=None):
+        """Title of a crashed app still on screen (AppMgr dropped it; its crash dialog is up), else None."""
+        st = st or self.state()
+        return st.get("foreground") if st.get("foreground_state") == "crashed" else None
+
+    def dismiss_crash(self, wait=10):
+        """Dismiss the crash dialog of a crashed app (a touch on its OK: injected buttons do not reach it) and wait
+        until the dead process has released the screen. Returns the title, or None if nothing had crashed."""
+        t = self.crashed()
+        if not t:
+            return None
+        self.touch(*self.CRASH_OK_XY)
+        deadline = time.monotonic() + wait
+        while self.crashed():
+            if time.monotonic() > deadline:
+                raise CompletionTimeout(f"crash dialog of {t}: still up {wait} s after touching OK")
+            time.sleep(0.3)
+        return t
+
     def close(self, titleid="", wait=10):
         """Close one app (or all); waits until it is gone from the running list and the screen. Agents with
         kernel API 8 also wait (up to 10 s) for the app's process to exit before replying, so its files are free;
         "OK closed (pid ... still exiting ...)" means it had not exited by then."""
-        running = self.running()
+        st = self.state()
+        running = [x["titleid"] for x in st["apps"]]
+        dead = self.crashed(st)
+        if dead and (not titleid or titleid == dead):
+            self.dismiss_crash(wait or 10)
+            return f"dismissed the crash dialog of {dead}"
         if (titleid and titleid not in running) or (not titleid and not running):
             return "nothing to close"
         before = [] if not wait else ([titleid] if titleid else running)
@@ -1234,6 +1260,9 @@ def main(argv):
         out = args[0] if args else time.strftime("vita_%Y%m%d_%H%M%S.png")
         info = a.screenshot_png(out)
         print(out, info)
+        if a.crashed():
+            print("note: a crashed app holds the screen; this is its last frame. SceShell's crash dialog on top is not "
+                  "in the capture (`vwa.py close` dismisses it).")
     elif cmd == "capture":
         x, y, w, h = map(int, args[:4])
         step = int(args[4]) if len(args) > 4 and args[4].isdigit() else 1

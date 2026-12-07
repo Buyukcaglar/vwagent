@@ -466,41 +466,6 @@ static char *strip_alloc(SceUID *uid, unsigned int row_bytes, unsigned int max_r
   }
 }
 
-static void h_screenshot(Sess *s, char *arg) {
-  VwaFbInfo fi;
-  if (fb_info(&fi) < 0) { sess_reply(s, "ERR no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
-  if (!fi.width || !fi.height || fi.width > 4096 || fi.height > 4096) { sess_reply(s, "ERR bad framebuffer size"); return; }
-  SceUID uid;
-  unsigned int row = fi.width * 4, strip;
-  char *buf = strip_alloc(&uid, row, fi.height, 0, &strip);
-  if (!buf) { sess_reply(s, "ERR out of memory"); return; }
-  FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat, VWA_FB_LAYER_AUTO};
-  char tid[32];
-  titleid_of_pid(fi.pid, tid, sizeof(tid));
-  VwaFbInfo used;
-  unsigned int n0 = fi.height < strip ? fi.height : strip;
-  int got = fb_read(&id, 1, 0, 0, 0, n0, buf, n0 * row, &used);   /* read the first strip before promising data */
-  if (got != (int)(n0 * row)) {
-    unsigned int d[7] = {0};
-    vwaKCtrlStatus(d);
-    sess_reply(s, "ERR framebuffer read 0x%08x %s (probe 0x%08x map 0x%08x row 0x%08x out 0x%08x)", got, fb_err_name(got), d[3], d[4], d[5], d[6]);
-    block_free(uid);
-    return;
-  }
-  if (sess_reply(s, "OK %u {\"w\":%u,\"h\":%u,\"format\":%u,\"foreground\":\"%s\",\"vblank\":%u}", row * fi.height, fi.width,
-                 fi.height, fi.pixelformat, tid, fi.vblankcount) < 0) { block_free(uid); s->quit = 1; return; }
-  for (unsigned int y = 0; y < fi.height; y += strip) {
-    unsigned int n = fi.height - y < strip ? fi.height - y : strip;
-    if (y) got = fb_read(&id, 1, 0, y, 0, n, buf, n * row, &used);
-    if (got != (int)(n * row)) {
-      alog("screenshot: strip at row %u failed 0x%08x (%s): closing the session", y, got, fb_err_name(got));
-      s->quit = 1;
-      break;
-    }
-    if (sess_send_raw(s, buf, n * row) < 0) { s->quit = 1; break; }
-  }
-  block_free(uid);
-}
 
 /* The geometry and owner of one display layer, without reading more than a pixel. */
 static int fb_probe(unsigned int layer, VwaFbInfo *out) {
@@ -552,14 +517,76 @@ static int cap_read(Cap *c, uint32_t y, uint32_t n) {
   return 0;
 }
 
-/* capture [X Y W H] [step N] [layer auto|app|shell|top]: region (default: whole screen), every Nth pixel and row
- * (1..16). layer (API 10): auto = the app's layer if there is one, else SceShell's (the pre-API-10 view); app,
- * shell = that layer alone; top = what the display shows: SceShell's layer (its dialogs, notifications, menus)
- * blended over the app's by its alpha. OK <n> {header}  + n bytes  + "END {...}" or "END ERR <code> ..." */
+/* Open a whole-screen view of what the display shows: the app's layer with SceShell's blended over it ("top"),
+ * SceShell's alone when no app is in front, or (kernel API < 10) the pre-API-10 single-layer view. Fills c->id,
+ * c->ovl_id/c->ovl and *fi (the base layer). Returns 0 or a kernel error. */
+static int view_open(Cap *c, int want_top, VwaFbInfo *fi) {
+  memset(c, 0, sizeof(*c));
+  int top = want_top && agent_kernel_ok() && g_kinfo.api >= 10;
+  unsigned int layer = top ? VWA_FB_LAYER_APP : VWA_FB_LAYER_AUTO;
+  int r = top ? fb_probe(layer, fi) : fb_info(fi);
+  if (top && r < 0) { top = 0; layer = VWA_FB_LAYER_SHELL; r = fb_probe(layer, fi); }   /* no app: SceShell alone */
+  if (r < 0) return r;
+  VwaFbInfo sfi;
+  c->ovl = top && fb_probe(VWA_FB_LAYER_SHELL, &sfi) == 0 && sfi.pid != fi->pid && sfi.width == fi->width &&
+           sfi.height == fi->height && sfi.pixelformat == fi->pixelformat;
+  c->id = (FbId){fi->pid, fi->width, fi->height, fi->pitch, fi->pixelformat, layer};
+  if (c->ovl) c->ovl_id = (FbId){sfi.pid, sfi.width, sfi.height, sfi.pitch, sfi.pixelformat, VWA_FB_LAYER_SHELL};
+  return 0;
+}
+
+/* legacy "screenshot": what the display shows (see view_open). A failure after the header closes the connection
+ * (the client sees a short payload), never zero-filled rows. */
+static void h_screenshot(Sess *s, char *arg) {
+  (void)arg;
+  Cap c;
+  VwaFbInfo fi;
+  if (view_open(&c, 1, &fi) < 0) { sess_reply(s, "ERR no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
+  if (!fi.width || !fi.height || fi.width > 4096 || fi.height > 4096) { sess_reply(s, "ERR bad framebuffer size"); return; }
+  SceUID uid;
+  unsigned int row = fi.width * 4, strip, nbuf = c.ovl ? 2 : 1;
+  char *mem = strip_alloc(&uid, row * nbuf, fi.height, 0, &strip);
+  if (!mem) { sess_reply(s, "ERR out of memory"); return; }
+  c.w = fi.width;
+  c.buf = mem;
+  c.sbuf = mem + strip * row;
+  char tid[32];
+  titleid_of_pid(fi.pid, tid, sizeof(tid));
+  unsigned int n0 = fi.height < strip ? fi.height : strip;
+  int err = cap_read(&c, 0, n0);   /* read the first strip before promising data */
+  if (err) {
+    unsigned int d[7] = {0};
+    vwaKCtrlStatus(d);
+    sess_reply(s, "ERR framebuffer read 0x%08x %s (probe 0x%08x map 0x%08x row 0x%08x out 0x%08x)", err, fb_err_name(err), d[3], d[4], d[5], d[6]);
+    block_free(uid);
+    return;
+  }
+  if (sess_reply(s, "OK %u {\"w\":%u,\"h\":%u,\"format\":%u,\"foreground\":\"%s\",\"vblank\":%u,\"overlay_pid\":%d}", row * fi.height,
+                 fi.width, fi.height, fi.pixelformat, tid, fi.vblankcount, c.ovl ? c.ovl_id.pid : 0) < 0) {
+    block_free(uid); s->quit = 1; return;
+  }
+  for (unsigned int y = 0; y < fi.height; y += strip) {
+    unsigned int n = fi.height - y < strip ? fi.height - y : strip;
+    if (y && (err = cap_read(&c, y, n)) != 0) {
+      alog("screenshot: strip at row %u failed 0x%08x (%s): closing the session", y, err, fb_err_name(err));
+      s->quit = 1;
+      break;
+    }
+    if (sess_send_raw(s, c.buf, n * row) < 0) { s->quit = 1; break; }
+  }
+  block_free(uid);
+}
+
+/* capture [X Y W H] [step N] [layer top|app|shell|auto]: region (default: whole screen), every Nth pixel and row
+ * (1..16). layer (API 10): top (the default) = what the display shows: SceShell's layer (its dialogs,
+ * notifications, menus; fully transparent otherwise, seen 2026-12-07) blended over the app's by its alpha, or
+ * SceShell's alone at home; app, shell = that layer alone; auto = the pre-API-10 view (the app's layer if there
+ * is one, else SceShell's), which misses SceShell's dialogs over an app. OK <n> {header}  + n bytes  + "END {...}" or "END ERR <code> ..." */
 #define CAP_USAGE "ERR usage: capture [X Y W H] [step N] [layer auto|app|shell|top]"
 static void h_capture(Sess *s, char *arg) {
   uint32_t v[4], step = 1, layer = VWA_FB_LAYER_AUTO;
-  int nv = 0, top = 0;
+  int nv = 0, top = agent_kernel_ok() && g_kinfo.api >= 10;
+  if (top) layer = VWA_FB_LAYER_APP;
   char tok[16];
   const char *p = arg;
   int tl;
@@ -571,6 +598,7 @@ static void h_capture(Sess *s, char *arg) {
     }
     if (!strcmp(tok, "layer")) {
       if (tok_next(&p, tok, sizeof(tok)) <= 0) { sess_reply(s, CAP_USAGE); return; }
+      top = 0;
       if (!strcmp(tok, "auto")) layer = VWA_FB_LAYER_AUTO;
       else if (!strcmp(tok, "app")) layer = VWA_FB_LAYER_APP;
       else if (!strcmp(tok, "shell")) layer = VWA_FB_LAYER_SHELL;
@@ -582,7 +610,7 @@ static void h_capture(Sess *s, char *arg) {
     nv++;
   }
   if (nv != 0 && nv != 4) { sess_reply(s, CAP_USAGE); return; }
-  if (layer != VWA_FB_LAYER_AUTO && (!agent_kernel_ok() || g_kinfo.api < 10)) {
+  if ((layer != VWA_FB_LAYER_AUTO || top) && (!agent_kernel_ok() || g_kinfo.api < 10)) {
     sess_reply(s, "ERR E_UNSUPPORTED capture layers need kernel API 10");
     return;
   }

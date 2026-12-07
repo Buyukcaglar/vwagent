@@ -3,7 +3,7 @@
 #define VWAGENT_H
 
 #define VWA_VERSION_STR "0.4.0"
-#define VWA_KERNEL_API  10
+#define VWA_KERNEL_API  11
 #ifndef VWA_BUILD_ID
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
 #endif
@@ -28,6 +28,9 @@ typedef struct VwaFbInfo {
   unsigned int vblankcount;
   unsigned int head;
   unsigned int base;     /* (API 7) user address of the buffer: changes when the owner flips buffers */
+  int ovl_pid;           /* (API 11) VWA_FB_LAYER_TOP: SceShell's layer blended over this one (0: none) */
+  unsigned int ovl_vblank;
+  unsigned int ovl_pixels;   /* pixels of the rows read where SceShell's layer is not fully transparent */
 } VwaFbInfo;
 
 /* (API 7) region read with an owner/geometry expectation, see vwaKFbReadEx */
@@ -38,15 +41,21 @@ typedef struct VwaFbReq {
   unsigned int flags;    /* VWA_FB_EXPECT */
   int expect_pid;
   unsigned int expect_w, expect_h, expect_pitch, expect_fmt;
-  unsigned int layer;    /* (API 10) VWA_FB_LAYER_*: which display layer to read */
+  unsigned int layer;    /* (API 10) VWA_FB_LAYER_*: which display layer(s) to read */
 } VwaFbReq;
 #define VWA_FB_EXPECT 1
 /* SceDisplay layers of the primary head (ksceDisplayGetProcFrameBufInternal(-1, head, index)): index 0 is the app's
  * framebuffer, index 1 SceShell's. SceShell draws its dialogs (crash dialog, notifications, quick menu) in its own
- * layer while an app is in front; the display shows both. AUTO is the pre-API-10 choice: index 0, else index 1. */
+ * layer while an app is in front; the display shows both. Seen 2026-12-07: with an app in front and no dialog,
+ * SceShell's layer is fully transparent (alpha 0); a crash dialog is alpha 255 over a wash of alpha 77; at home
+ * there is no app layer and SceShell's is opaque.
+ * AUTO: the pre-API-10 choice (index 0, else index 1). APP, SHELL: that layer alone. TOP (API 11): what the display
+ * shows: the app's layer with SceShell's blended over it by its alpha (straight alpha, A8B8G8R8); SceShell's alone
+ * when there is no app layer. The expectation (VWA_FB_EXPECT) applies to the base layer. */
 #define VWA_FB_LAYER_AUTO  0
 #define VWA_FB_LAYER_APP   1
 #define VWA_FB_LAYER_SHELL 2
+#define VWA_FB_LAYER_TOP   3
 
 /* (API 7) identity of the kernel module and the platform it runs on */
 typedef struct VwaKInfo {

@@ -3,7 +3,7 @@
 
   python vwa.py [--host <vita-ip>] [--key ID:HEX | --key-file F] <command> [args]
 
-  ping | hello | state | stats | caps | screenshot [out.png] | capture X Y W H [step] [out.png]
+  ping | hello | state | stats | caps | screenshot [out.png] | capture X Y W H [step] [out.png] [--layer top|app|shell|auto]
   launch TITLEID [keep] | close [TITLEID] | running
   press BUTTONS [ms] | hold BUTTONS ms | release | keepawake [1 | 0 force]
   screen on|off | screen-hold SECONDS   (screen-on lease; leases from all clients only extend)
@@ -1273,12 +1273,18 @@ def main(argv):
         info = a.screenshot_png(out)
         print(out, info)
         if a.crashed():
-            print("note: a crashed app holds the screen; this is its last frame. SceShell's crash dialog on top is not "
-                  "in the capture (`vwa.py close` dismisses it).")
+            print("note: a crashed app holds the screen under SceShell's crash dialog"
+                  + ("" if info.get("overlay_pid") else " (not in this capture: agent kernel API < 10)")
+                  + "; `vwa.py close` dismisses it.")
     elif cmd == "capture":
+        layer = None
+        if "--layer" in args:
+            i = args.index("--layer")
+            layer = args[i + 1]
+            args = args[:i] + args[i + 2:]
         x, y, w, h = map(int, args[:4])
         step = int(args[4]) if len(args) > 4 and args[4].isdigit() else 1
-        info, data, end = a.capture(x, y, w, h, step)
+        info, data, end = a.capture(x, y, w, h, step, layer=layer)
         if args[-1].endswith(".png"):
             write_png(args[-1], info["ow"], info["oh"], data)
         print(json.dumps({"header": info, "end": end, "bytes": len(data)}))

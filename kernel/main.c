@@ -34,7 +34,7 @@ SceUID ksceKernelSysrootGetShellPid(void);   /* SceSysrootForDriver (sysroot.h w
 
 #define KERNEL_PID_ 0x10005
 static SceKernelFastMutex fb_mtx, ctrl_mtx;
-static unsigned char bounce[64 * 1024];
+static unsigned char bounce[64 * 1024], bounce2[64 * 1024];   /* base rows, SceShell's rows (TOP) */
 /* last capture errors: [0] direct copy probe, [1] map, [2] row copy, [3] copy to caller */
 static int last_err[4];
 
@@ -180,51 +180,90 @@ int vwaKFbInfo(VwaFbInfo *uinfo) {
 
 /* Region copy shared by vwaKFbRead and vwaKFbReadEx. Called with fb_mtx held. All bounds are checked before
  * anything is copied; returns bytes or <0. */
-static int fb_copy(const SceDisplayFrameBufInfo *fi, unsigned int y0, unsigned int rows, unsigned int x0,
-                   unsigned int cols, void *dst, unsigned int dst_size) {
+/* One layer's rows: a direct copy from the owner's process, or (when that fails) a kernel mapping of the strip. */
+typedef struct { const SceDisplayFrameBufInfo *fi; SceUID map_uid; const unsigned char *mapped; unsigned int y0; } FbSrc;
+
+static int src_open(FbSrc *s, const SceDisplayFrameBufInfo *fi, unsigned int y0, unsigned int rows, unsigned int x0, int note) {
+  s->fi = fi; s->map_uid = -1; s->mapped = NULL; s->y0 = y0;
+  if (fi->pid == KERNEL_PID_) return 0;
+  unsigned int pitch = fi->framebuf.pitch;
+  const unsigned char *base = (const unsigned char *)fi->framebuf.base;
+  unsigned char probe[4];
+  int r = ksceKernelCopyFromUserProc(fi->pid, probe, base + ((size_t)y0 * pitch + x0) * 4, 4);
+  if (r >= 0) return 0;
+  void *page = NULL;
+  SceSize ksize = 0;
+  SceUInt32 koff = 0;
+  s->map_uid = ksceKernelProcUserMap(fi->pid, "vwa_fbmap", 1 /* read */, base + (size_t)y0 * pitch * 4,
+                                     (size_t)rows * pitch * 4, &page, &ksize, &koff);
+  if (note) { last_err[0] = r; last_err[1] = s->map_uid < 0 ? s->map_uid : 0; }
+  if (s->map_uid < 0) return s->map_uid;
+  s->mapped = (const unsigned char *)page + koff;
+  return 0;
+}
+
+static int src_row(const FbSrc *s, unsigned int y, unsigned int x0, unsigned int row_bytes, unsigned char *out) {
+  unsigned int pitch = s->fi->framebuf.pitch;
+  if (s->mapped) { __builtin_memcpy(out, s->mapped + ((size_t)(y - s->y0) * pitch + x0) * 4, row_bytes); return 0; }
+  const unsigned char *src = (const unsigned char *)s->fi->framebuf.base + ((size_t)y * pitch + x0) * 4;
+  if (s->fi->pid == KERNEL_PID_) { __builtin_memcpy(out, src, row_bytes); return 0; }
+  return ksceKernelCopyFromUserProc(s->fi->pid, out, src, row_bytes);
+}
+
+static void src_close(FbSrc *s) {
+  if (s->map_uid >= 0) ksceKernelFreeMemBlock(s->map_uid);
+  s->map_uid = -1;
+}
+
+/* SceShell's layer (straight alpha, A8B8G8R8) over the base, in place; returns the pixels it touched. */
+static unsigned int blend_over(uint32_t *dst, const uint32_t *top, unsigned int n) {
+  unsigned int touched = 0;
+  for (unsigned int i = 0; i < n; i++) {
+    uint32_t t = top[i], a = t >> 24;
+    if (!a) continue;
+    touched++;
+    if (a == 255) { dst[i] = t; continue; }
+    uint32_t d = dst[i], o = 0xFF000000u;
+    for (int sh = 0; sh < 24; sh += 8) o |= ((((t >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a) + 127) / 255) << sh;
+    dst[i] = o;
+  }
+  return touched;
+}
+
+/* Copy a region of fi (with ovl, when given, blended over it) to the caller. *ovl_pixels counts blended pixels. */
+static int fb_copy(const SceDisplayFrameBufInfo *fi, const SceDisplayFrameBufInfo *ovl, unsigned int y0, unsigned int rows,
+                   unsigned int x0, unsigned int cols, void *dst, unsigned int dst_size, unsigned int *ovl_pixels) {
   unsigned int w = fi->framebuf.width, h = fi->framebuf.height, pitch = fi->framebuf.pitch;
   if (!w || !h || w > 4096 || h > 4096 || pitch < w || pitch > 4096) return VWA_KERR_GEOMETRY;
+  if (ovl && (ovl->framebuf.width != w || ovl->framebuf.height != h || ovl->framebuf.pitch < w || ovl->framebuf.pitch > 4096 ||
+              ovl->framebuf.pixelformat != fi->framebuf.pixelformat))
+    return VWA_KERR_GEOMETRY;
   if (!cols) { x0 = 0; cols = w; }
   if (x0 >= w || cols > w - x0 || y0 >= h || !rows || rows > h - y0) return VWA_KERR_GEOMETRY;
   unsigned int row_bytes = cols * 4;
   if (row_bytes > sizeof(bounce) || (unsigned long long)rows * row_bytes > dst_size) return VWA_KERR_GEOMETRY;
   unsigned int per = sizeof(bounce) / row_bytes, done = 0;
-  const unsigned char *base = (const unsigned char *)fi->framebuf.base;
-  /* Fallback when a direct copy fails: map the strip of the owner's framebuffer into the kernel. */
-  SceUID map_uid = -1;
-  const unsigned char *mapped = NULL;
-  int ret;
-  if (fi->pid != KERNEL_PID_) {
-    unsigned char probe[4];
-    int r = ksceKernelCopyFromUserProc(fi->pid, probe, base + ((size_t)y0 * pitch + x0) * 4, 4);
-    if (r < 0) {
-      void *page = NULL;
-      SceSize ksize = 0;
-      SceUInt32 koff = 0;
-      map_uid = ksceKernelProcUserMap(fi->pid, "vwa_fbmap", 1 /* read */, base + (size_t)y0 * pitch * 4,
-                                      (size_t)rows * pitch * 4, &page, &ksize, &koff);
-      if (map_uid < 0) { last_err[0] = r; last_err[1] = map_uid; return map_uid; }
-      mapped = (const unsigned char *)page + koff;
-      last_err[0] = r; last_err[1] = 0;
-    }
-  }
+  FbSrc a, b;
+  int ret = src_open(&a, fi, y0, rows, x0, 1);
+  if (ret < 0) return ret;
+  b.map_uid = -1;
+  if (ovl && (ret = src_open(&b, ovl, y0, rows, x0, 0)) < 0) { src_close(&a); return ret; }
   while (done < rows) {
     unsigned int n = rows - done < per ? rows - done : per;
     for (unsigned int i = 0; i < n; i++) {
-      size_t off = ((size_t)(y0 + done + i) * pitch + x0) * 4;
-      int r = 0;
-      if (mapped) __builtin_memcpy(bounce + i * row_bytes, mapped + ((size_t)(done + i) * pitch + x0) * 4, row_bytes);
-      else if (fi->pid == KERNEL_PID_) __builtin_memcpy(bounce + i * row_bytes, base + off, row_bytes);
-      else r = ksceKernelCopyFromUserProc(fi->pid, bounce + i * row_bytes, base + off, row_bytes);
-      if (r < 0) { last_err[2] = r; ret = r; goto unmap; }
+      int r = src_row(&a, y0 + done + i, x0, row_bytes, bounce + i * row_bytes);
+      if (r >= 0 && ovl) r = src_row(&b, y0 + done + i, x0, row_bytes, bounce2 + i * row_bytes);
+      if (r < 0) { last_err[2] = r; ret = r; goto out; }
     }
+    if (ovl) *ovl_pixels += blend_over((uint32_t *)bounce, (const uint32_t *)bounce2, n * cols);
     int r = ksceKernelCopyToUser((unsigned char *)dst + (size_t)done * row_bytes, bounce, n * row_bytes);
-    if (r < 0) { last_err[3] = r; ret = r; goto unmap; }
+    if (r < 0) { last_err[3] = r; ret = r; goto out; }
     done += n;
   }
   ret = (int)(rows * row_bytes);
-unmap:
-  if (map_uid >= 0) ksceKernelFreeMemBlock(map_uid);
+out:
+  src_close(&a);
+  src_close(&b);
   return ret;
 }
 
@@ -242,7 +281,8 @@ int vwaKFbRead(unsigned int y0_rows, unsigned int expect_width, void *dst, unsig
     unsigned int h = fi.framebuf.height;
     if (y0 < h && rows > h - y0) rows = h - y0;
     if (expect_width && (unsigned long long)rows * expect_width * 4 > dst_size) rows = dst_size / (expect_width * 4);
-    ret = fb_copy(&fi, y0, rows, 0, 0, dst, dst_size);
+    unsigned int px = 0;
+    ret = fb_copy(&fi, NULL, y0, rows, 0, 0, dst, dst_size, &px);
   }
   ksceKernelUnlockFastMutex(&fb_mtx);
   EXIT_SYSCALL(state);
@@ -257,20 +297,30 @@ int vwaKFbReadEx(const VwaFbReq *ureq, void *dst, unsigned int dst_size, VwaFbIn
   SceDisplayFrameBufInfo fi;
   int head = 0;
   __builtin_memset(&req, 0, sizeof(req));
-  if (ksceKernelCopyFromUser(&req, ureq, sizeof(req)) < 0 || req.size != sizeof(req) || req.layer > VWA_FB_LAYER_SHELL) {
+  if (ksceKernelCopyFromUser(&req, ureq, sizeof(req)) < 0 || req.size != sizeof(req) || req.layer > VWA_FB_LAYER_TOP) {
     ret = VWA_KERR_ARGS;
     goto out_nolock;
   }
   ksceKernelLockFastMutex(&fb_mtx);
-  if (get_fb_layer(&fi, &head, req.layer) < 0) ret = VWA_KERR_NOFB;
+  /* TOP: the app's layer with SceShell's over it, or SceShell's alone when there is no app layer */
+  SceDisplayFrameBufInfo ofi;
+  int have_ovl = 0, ohead = 0;
+  unsigned int opx = 0;
+  int got = req.layer == VWA_FB_LAYER_TOP ? get_fb_layer(&fi, &head, VWA_FB_LAYER_APP) : get_fb_layer(&fi, &head, req.layer);
+  if (req.layer == VWA_FB_LAYER_TOP) {
+    if (got < 0) got = get_fb_layer(&fi, &head, VWA_FB_LAYER_SHELL);
+    else have_ovl = get_fb_layer(&ofi, &ohead, VWA_FB_LAYER_SHELL) == 0 && ofi.pid != fi.pid;
+  }
+  if (got < 0) ret = VWA_KERR_NOFB;
   else if ((req.flags & VWA_FB_EXPECT) &&
            (fi.pid != req.expect_pid || fi.framebuf.width != req.expect_w || fi.framebuf.height != req.expect_h ||
             fi.framebuf.pitch != req.expect_pitch || fi.framebuf.pixelformat != req.expect_fmt))
     ret = VWA_KERR_CHANGED;
-  else ret = fb_copy(&fi, req.y0, req.rows, req.x0, req.cols, dst, dst_size);
+  else ret = fb_copy(&fi, have_ovl ? &ofi : NULL, req.y0, req.rows, req.x0, req.cols, dst, dst_size, &opx);
   if (uused && ret != VWA_KERR_NOFB) {
     VwaFbInfo o;
     fill_info(&o, &fi, head);
+    if (have_ovl) { o.ovl_pid = ofi.pid; o.ovl_vblank = ofi.vblankcount; o.ovl_pixels = opx; }
     if (ksceKernelCopyToUser(uused, &o, sizeof(o)) < 0 && ret >= 0) ret = VWA_KERR_ARGS;
   }
   ksceKernelUnlockFastMutex(&fb_mtx);

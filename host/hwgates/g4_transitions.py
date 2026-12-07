@@ -64,9 +64,11 @@ def observer():
             if len(errors) < 20:
                 errors.append({"phase": marks["phase"], "kind": k, "error": f"CaptureError: {e}"})
         except (OSError, vwa.AgentError) as e:
-            stats["short"] += 1
+            # an "ERR ..." line before the header is an explicit refusal, not a silently short capture
+            k = "oom" if "out of memory" in str(e) else "explicit_errors" if isinstance(e, vwa.AgentError) else "short"
+            stats[k] += 1
             if len(errors) < 20:
-                errors.append({"phase": marks["phase"], "kind": "short", "error": f"{type(e).__name__}: {e}"})
+                errors.append({"phase": marks["phase"], "kind": k, "error": f"{type(e).__name__}: {e}"})
 
 
 def unlock_retrying(tries=6):
@@ -120,5 +122,6 @@ for k, v in g.data["zero_by_phase"].items():
 for z in zero_frames[:12]:
     g.note(f"first zero frame: {z}")
 g.check("no silently short capture", stats["short"] == 0, str(stats))
+g.check("no capture refused for memory", stats["oom"] == 0, str(stats))
 g.check("no all-zero full capture while the display is on", stats["zero"] == 0, str(stats))
 sys.exit(g.finish())

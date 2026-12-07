@@ -42,17 +42,71 @@ static void reply_json(Sess *s, JBuf *j) {
   sess_send_raw(s, "\n", 1);
 }
 
-/* App processes AppMgr listed recently (newest first), for fbdiag: on 2026-12-06 a game was on screen while
- * AppMgr listed nothing, so the pids it listed before are the only handle on such a process.
- * Sessions update it without a lock: a race can only drop or repeat an entry of this diagnostic list. */
-static int g_seen_pids[VWA_FBDIAG_PIDS];
+/* App processes AppMgr listed recently (newest first) and their titles. AppMgr stops listing an app that crashed
+ * (until its dialog is dismissed) or that the system auto-suspended (no input for ~2 min; the process stays,
+ * frozen), so the pids it listed before are the only handle on such a process. A spinlock: sections are short. */
+typedef struct { int pid; char tid[16]; } SeenApp;
+static SeenApp g_seen[VWA_FBDIAG_PIDS];
+static volatile char g_seen_lock;
 
-static void seen_pid(int pid) {
-  if (pid <= 0 || __atomic_load_n(&g_seen_pids[0], __ATOMIC_RELAXED) == pid) return;
+static void seen_lock(void) { while (__atomic_test_and_set(&g_seen_lock, __ATOMIC_ACQUIRE)) sceKernelDelayThread(50); }
+static void seen_unlock(void) { __atomic_clear(&g_seen_lock, __ATOMIC_RELEASE); }
+
+static void seen_app(int pid, const char *tid) {
+  if (pid <= 0) return;
+  seen_lock();
   int i = 0;
-  while (i < VWA_FBDIAG_PIDS - 1 && __atomic_load_n(&g_seen_pids[i], __ATOMIC_RELAXED) != pid) i++;
-  for (; i > 0; i--) __atomic_store_n(&g_seen_pids[i], __atomic_load_n(&g_seen_pids[i - 1], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-  __atomic_store_n(&g_seen_pids[0], pid, __ATOMIC_RELAXED);
+  while (i < VWA_FBDIAG_PIDS - 1 && g_seen[i].pid != pid) i++;
+  for (; i > 0; i--) g_seen[i] = g_seen[i - 1];
+  g_seen[0].pid = pid;
+  str_copy(g_seen[0].tid, tid, sizeof(g_seen[0].tid));
+  seen_unlock();
+}
+
+static int seen_snapshot(SeenApp *out) {
+  int n = 0;
+  seen_lock();
+  for (int i = 0; i < VWA_FBDIAG_PIDS; i++) if (g_seen[i].pid > 0) out[n++] = g_seen[i];
+  seen_unlock();
+  return n;
+}
+
+static void titleid_of_pid(SceUID pid, char *out, int cap);
+
+/* Apps whose process still exists although AppMgr no longer lists them, other than the one holding the app layer
+ * (that one crashed and waits on its dialog): auto-suspended apps. sceAppMgrDestroy* cannot reach them and their
+ * files stay open. only_tid: just that title (NULL: all). Needs kernel API 9 (process status) for the list to be
+ * trusted; returns the count, or 0 without it. */
+typedef struct { int pid, status; char tid[16]; } HiddenApp;
+static int hidden_apps(const char *only_tid, HiddenApp *out) {
+  if (!agent_kernel_ok() || g_kinfo.api < 9) return 0;
+  SeenApp seen[VWA_FBDIAG_PIDS];
+  int ns = seen_snapshot(seen);
+  SceInt32 ids[16];
+  int cnt = sceAppMgrGetRunningAppIdListForShell(ids, 16);
+  VwaFbDiag d;
+  memset(&d, 0, sizeof(d));
+  d.size = sizeof(d);
+  SeenApp cand[VWA_FBDIAG_PIDS];
+  for (int k = 0; k < ns; k++) {
+    int listed = 0;
+    for (int i = 0; i < cnt && i < 16; i++) if (sceAppMgrGetProcessIdByAppIdForShell(ids[i]) == seen[k].pid) listed = 1;
+    if (listed || (only_tid && strcmp(seen[k].tid, only_tid))) continue;
+    cand[d.npids] = seen[k];
+    d.pids[d.npids++] = seen[k].pid;
+  }
+  if (!d.npids || vwaKFbDiag(&d) < 0) return 0;
+  int layer = 0, n = 0;
+  for (unsigned int i = 0; i < d.nent && i < VWA_FBDIAG_ENTS; i++)
+    if (d.ent[i].req_pid == -1 && d.ent[i].index == 0 && d.ent[i].ret >= 0 && d.ent[i].base) layer = d.ent[i].pid;
+  for (unsigned int i = 0; i < d.npids; i++) {
+    if (d.proc_ret[i] < 0 || d.pids[i] == layer || d.pids[i] == d.shell_pid) continue;
+    out[n].pid = d.pids[i];
+    out[n].status = d.pstatus[i];
+    str_copy(out[n].tid, cand[i].tid, sizeof(out[n].tid));
+    n++;
+  }
+  return n;
 }
 
 static void titleid_of_pid(SceUID pid, char *out, int cap) {
@@ -203,9 +257,9 @@ static void h_state(Sess *s, char *arg) {
   int cnt = sceAppMgrGetRunningAppIdListForShell(ids, 16);
   for (int i = 0; i < cnt && i < 16; i++) {
     SceUID pid = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
-    seen_pid(pid);
     if (have_fb && pid == fi.pid) fg_listed = 1;
     titleid_of_pid(pid, tid, sizeof(tid));
+    seen_app(pid, tid);
     jb_add(&j, "%s{\"titleid\":", i ? "," : "");
     jb_str(&j, tid);
     jb_add(&j, ",\"pid\":%d,\"appid\":%d}", pid, ids[i]);
@@ -214,8 +268,24 @@ static void h_state(Sess *s, char *arg) {
   /* foreground_state: "home" SceShell's own framebuffer; "app" an app AppMgr lists; "crashed" the app layer is
    * held by a process AppMgr no longer lists. Seen on the console (VWCRASH01, 2026-12-07): after a crash AppMgr
    * drops the app at once, but its process and its last frame stay until the crash dialog (drawn by SceShell on
-   * top, not in the capture) is dismissed; injected buttons do not reach that dialog, a touch on its OK does. */
-  jb_add(&j, "\"foreground_state\":\"%s\",", !have_fb ? "unknown" : fi.pid == sceKernelGetProcessId() ? "home" : fg_listed ? "app" : "crashed");
+   * top, not in the capture) is dismissed; injected buttons do not reach that dialog, a touch on its OK does.
+   * "suspended" (API 9): SceShell is on screen but an app AppMgr no longer lists still has its process: the system
+   * suspended it after ~2 min without input (seen 2026-12-07: frozen black screen, `close` could not end it, its
+   * files stayed open). Listed in "suspended"; `close` ends it. */
+  HiddenApp hid[VWA_FBDIAG_PIDS];
+  int nhid = hidden_apps(NULL, hid);
+  int home = have_fb && fi.pid == sceKernelGetProcessId();
+  jb_add(&j, "\"foreground_state\":\"%s\",",
+         !have_fb ? "unknown" : home ? (nhid ? "suspended" : "home") : fg_listed ? "app" : "crashed");
+  if (agent_kernel_ok() && g_kinfo.api >= 9) {
+    jb_add(&j, "\"suspended\":[");
+    for (int i = 0; i < nhid; i++) {
+      jb_add(&j, "%s{\"titleid\":", i ? "," : "");
+      jb_str(&j, hid[i].tid);
+      jb_add(&j, ",\"pid\":%d,\"status\":\"0x%08x\"}", hid[i].pid, (unsigned)hid[i].status);
+    }
+    jb_add(&j, "],");
+  }
   struct { unsigned long long max, free; unsigned int cluster; void *unk; } df;
   memset(&df, 0, sizeof(df));
   if (sceIoDevctl("ux0:", 0x3001, NULL, 0, &df, sizeof(df)) >= 0)
@@ -297,7 +367,7 @@ static void h_fbdiag(Sess *s, char *arg) {
   VwaFbDiag d;
   memset(&d, 0, sizeof(d));
   d.size = sizeof(d);
-  char tok[16];
+  char tok[16], tid[32];
   const char *p = arg;
   int tl;
   while ((tl = tok_next(&p, tok, sizeof(tok))) != 0) {
@@ -313,17 +383,18 @@ static void h_fbdiag(Sess *s, char *arg) {
   int apps[16], napps = 0;
   for (int i = 0; i < cnt && i < 16; i++) {
     apps[napps] = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
-    seen_pid(apps[napps]);
+    titleid_of_pid(apps[napps], tid, sizeof(tid));
+    seen_app(apps[napps], tid);
     napps++;
   }
-  if (!d.npids)
-    for (int i = 0; i < VWA_FBDIAG_PIDS; i++) {
-      int pid = __atomic_load_n(&g_seen_pids[i], __ATOMIC_RELAXED);
-      if (pid > 0) d.pids[d.npids++] = pid;
-    }
+  if (!d.npids) {
+    SeenApp seen[VWA_FBDIAG_PIDS];
+    int ns = seen_snapshot(seen);
+    for (int i = 0; i < ns; i++) d.pids[d.npids++] = seen[i].pid;
+  }
   int r = vwaKFbDiag(&d);
   if (r < 0) { sess_reply(s, "ERR E_FBDIAG 0x%08x", r); return; }
-  char jb_mem[3072], tid[32];
+  char jb_mem[3072];
   JBuf j;
   jb_init(&j, jb_mem, sizeof(jb_mem));
   jb_add(&j, "{\"head\":%d,\"shell_pid\":%d,\"self_pid\":%d,\"apps_ret\":%d,\"apps\":[", d.head, d.shell_pid,
@@ -334,7 +405,8 @@ static void h_fbdiag(Sess *s, char *arg) {
     titleid_of_pid(d.pids[i], tid, sizeof(tid));
     jb_add(&j, "%s{\"pid\":%d,\"titleid\":", i ? "," : "", d.pids[i]);
     jb_str(&j, tid);
-    jb_add(&j, ",\"ret\":\"0x%08x\",\"ppid\":%d}", (unsigned)d.proc_ret[i], d.ppid[i]);
+    jb_add(&j, ",\"ret\":\"0x%08x\",\"ppid\":%d,\"status_ret\":\"0x%08x\",\"status\":\"0x%08x\"}", (unsigned)d.proc_ret[i],
+           d.ppid[i], (unsigned)d.pstatus_ret[i], (unsigned)d.pstatus[i]);
   }
   jb_add(&j, "],\"fb\":[");
   for (unsigned int i = 0; i < d.nent && i < VWA_FBDIAG_ENTS; i++) {
@@ -686,10 +758,23 @@ static void h_close(Sess *s, char *arg) {
     char name[32] = {0};
     if (pid > 0 && (!n || (sceAppMgrGetNameById(pid, name) >= 0 && !strcmp(name, tid)))) d.pids[d.npids++] = pid;
   }
-  int r = n ? sceAppMgrDestroyAppByName(tid) : sceAppMgrDestroyOtherApp();
-  alog("close %s -> 0x%08x", n ? tid : "(all)", r);
-  if (r < 0) { sess_reply(s, "ERR close 0x%08x", r); return; }
-  if (!d.npids || !agent_kernel_ok() || g_kinfo.api < 8) { sess_reply(s, "OK closed"); return; }
+  /* An auto-suspended app (API 9) is out of AppMgr's reach: end its process directly. */
+  HiddenApp hid[VWA_FBDIAG_PIDS];
+  int nhid = hidden_apps(n ? tid : NULL, hid), listed = d.npids, ended = 0, r = 0;
+  if (listed || !nhid) {
+    r = n ? sceAppMgrDestroyAppByName(tid) : sceAppMgrDestroyOtherApp();
+    alog("close %s -> 0x%08x", n ? tid : "(all)", r);
+    if (r < 0 && !nhid) { sess_reply(s, "ERR close 0x%08x", r); return; }
+  }
+  char note[64] = "";
+  for (int i = 0; i < nhid; i++) {
+    int k = vwaKKillProcess(hid[i].pid);
+    alog("close: suspended %s pid 0x%x (status 0x%x) kill -> 0x%08x", hid[i].tid, hid[i].pid, hid[i].status, k);
+    if (k < 0) { sess_reply(s, "ERR close: suspended %s pid 0x%x kill 0x%08x", hid[i].tid, hid[i].pid, k); return; }
+    if (d.npids < VWA_FBDIAG_PIDS) d.pids[d.npids++] = hid[i].pid;
+    if (!ended++) snprintf(note, sizeof(note), " (ended suspended %s)", hid[i].tid);
+  }
+  if (!d.npids || !agent_kernel_ok() || g_kinfo.api < 8) { sess_reply(s, "OK closed%s", note); return; }
   int alive = 0;
   for (int t = 0; t < 100; t++) {
     if (vwaKFbDiag(&d) < 0) { alive = 0; break; }
@@ -700,8 +785,8 @@ static void h_close(Sess *s, char *arg) {
   }
   if (alive) {
     alog("close %s: pid 0x%x still exiting after 10 s", n ? tid : "(all)", alive);
-    sess_reply(s, "OK closed (pid 0x%x still exiting after 10 s)", alive);
-  } else sess_reply(s, "OK closed");
+    sess_reply(s, "OK closed%s (pid 0x%x still exiting after 10 s)", note, alive);
+  } else sess_reply(s, "OK closed%s", note);
 }
 
 static void h_uri(Sess *s, char *arg) {

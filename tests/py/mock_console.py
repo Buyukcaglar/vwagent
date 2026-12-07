@@ -123,6 +123,7 @@ class Console:
         self.lock_screen = False
         self.fg = "main"
         self.crashed = None   # title of a crashed app whose crash dialog is up (crash_app())
+        self.suspended = []   # titles the system auto-suspended (suspend_app())
         self.apps = []
         self.health_delay = 0.0
         self.boot_count = 0
@@ -397,9 +398,10 @@ class Console:
             return f"OK pong {a['version']} kernel={int(a['kernel_ok'])}"
         if name == "state":
             fg = self.crashed or self.fg
-            fs = "crashed" if self.crashed else "home" if fg == "main" else "app"
+            fs = "crashed" if self.crashed else ("suspended" if self.suspended else "home") if fg == "main" else "app"
             return "OK " + json.dumps({"version": a["version"], "uptime_ms": int((time.monotonic() - self.boot_time) * 1000), "foreground": fg,
-                                       "foreground_state": fs, "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps]})
+                                       "foreground_state": fs, "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps],
+                                       "suspended": [{"titleid": t, "pid": 5, "status": "0x00000000"} for t in self.suspended]})
         if name == "reboot":
             if p2 and not self._owner_ok(sess):
                 return self._owned()
@@ -420,6 +422,10 @@ class Console:
                 return self._owned()
             if not self.faults.get("close_noop"):
                 self.apps = [t for t in self.apps if arg and t != arg]
+                ended = [t for t in self.suspended if not arg or t == arg]
+                self.suspended = [t for t in self.suspended if t not in ended]
+                if ended:
+                    return f"OK closed (ended suspended {ended[0]})"
             return "OK closed"
         if name in ("press", "touch", "swipe", "hold", "release"):
             if p2 and not self._owner_ok(sess):
@@ -527,6 +533,12 @@ class Console:
                                        "procs": [{"pid": p, "titleid": "pid:0x%x" % p, "ret": "0x00000000", "ppid": 3} for p in pids],
                                        "fb": [ent(r, i) for r in [-1, 3] + pids for i in (0, 1)]})
         return f"ERR unknown command '{name}'"
+
+    def suspend_app(self, titleid):
+        """The system auto-suspended the app: AppMgr drops it, SceShell (black) is on screen, the process stays."""
+        self.apps = [t for t in self.apps if t != titleid]
+        self.fg = "main"
+        self.suspended.append(titleid)
 
     def crash_app(self, titleid):
         """The app crashed: AppMgr drops it, its last frame stays on screen under the crash dialog."""

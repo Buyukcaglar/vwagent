@@ -470,6 +470,12 @@ class Agent:
         st = st or self.state()
         return st.get("foreground") if st.get("foreground_state") == "crashed" else None
 
+    def suspended(self, st=None):
+        """Titles of apps the system auto-suspended (no input for ~2 min): their process is frozen, AppMgr no
+        longer lists them and the screen shows SceShell's black frame. `close` ends them (kernel API 9)."""
+        st = st or self.state()
+        return [x["titleid"] for x in st.get("suspended", [])]
+
     def dismiss_crash(self, wait=10):
         """Dismiss the crash dialog of a crashed app (a touch on its OK: injected buttons do not reach it) and wait
         until the dead process has released the screen. Returns the title, or None if nothing had crashed."""
@@ -487,9 +493,10 @@ class Agent:
     def close(self, titleid="", wait=10):
         """Close one app (or all); waits until it is gone from the running list and the screen. Agents with
         kernel API 8 also wait (up to 10 s) for the app's process to exit before replying, so its files are free;
-        "OK closed (pid ... still exiting ...)" means it had not exited by then."""
+        "OK closed (pid ... still exiting ...)" means it had not exited by then. Kernel API 9 agents also end
+        auto-suspended apps (see suspended())."""
         st = self.state()
-        running = [x["titleid"] for x in st["apps"]]
+        running = [x["titleid"] for x in st["apps"]] + self.suspended(st)
         dead = self.crashed(st)
         if dead and (not titleid or titleid == dead):
             self.dismiss_crash(wait or 10)
@@ -501,7 +508,8 @@ class Agent:
         deadline = time.monotonic() + (wait or 0)
         while before:
             s = self.state()
-            if not any(t in [x["titleid"] for x in s["apps"]] or s.get("foreground") == t for t in before):
+            if not any(t in [x["titleid"] for x in s["apps"]] + self.suspended(s) or s.get("foreground") == t
+                       for t in before):
                 break
             if time.monotonic() > deadline:
                 raise CompletionTimeout(f"close {titleid or '(all)'}: still running after {wait} s")

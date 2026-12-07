@@ -82,6 +82,20 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(count(self.c, "touch 480 437"), 1)
         self.assertEqual(count(self.c, "close"), 0)
 
+    def test_close_ends_an_auto_suspended_app(self):
+        self.c = console()
+        a = agent(self.c)
+        a.launch("VWCRASH01")
+        self.c.suspend_app("VWCRASH01")
+        st = a.state()
+        self.assertEqual((st["foreground"], st["foreground_state"], st["apps"]), ("main", "suspended", []))
+        self.assertEqual(a.suspended(), ["VWCRASH01"])
+        self.assertIsNone(a.crashed())
+        self.assertEqual(a.close("VWCRASH01"), "closed (ended suspended VWCRASH01)")
+        self.assertEqual(a.suspended(), [])
+        self.assertEqual(a.state()["foreground_state"], "home")
+        self.assertEqual(a.close("VWCRASH01"), "nothing to close")
+
     def test_lost_error_reply_is_confirmed_failure(self):
         self.c = console()
         a = agent(self.c)

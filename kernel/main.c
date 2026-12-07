@@ -17,6 +17,7 @@
 #include <psp2kern/kernel/threadmgr.h>
 #include <psp2kern/kernel/suspend.h>
 #include <psp2kern/kernel/processmgr.h>
+#include <psp2kern/appmgr.h>
 SceUID ksceKernelSysrootGetShellPid(void);   /* SceSysrootForDriver (sysroot.h would redefine ENTER_SYSCALL) */
 #include <psp2kern/display.h>
 #include <psp2kern/ctrl.h>
@@ -112,6 +113,9 @@ int vwaKFbDiag(VwaFbDiag *ud) {
       pi.size = sizeof(pi);
       d.proc_ret[i] = ksceKernelGetProcessInfo(d.pids[i], &pi);
       d.ppid[i] = d.proc_ret[i] >= 0 ? pi.ppid : 0;
+      int st = 0;
+      d.pstatus_ret[i] = ksceKernelGetProcessStatus(d.pids[i], &st);
+      d.pstatus[i] = d.pstatus_ret[i] >= 0 ? st : 0;
       req[nreq++] = d.pids[i];
     }
     d.nent = 0;
@@ -134,6 +138,19 @@ int vwaKFbDiag(VwaFbDiag *ud) {
       }
     ret = ksceKernelCopyToUser(ud, &d, sizeof(d));
   }
+  EXIT_SYSCALL(state);
+  return ret;
+}
+
+int vwaKKillProcess(int pid) {
+  unsigned int state;
+  ENTER_SYSCALL(state);
+  int ret;
+  SceKernelProcessInfo pi;
+  __builtin_memset(&pi, 0, sizeof(pi));
+  pi.size = sizeof(pi);
+  if (pid <= 0 || pid == KERNEL_PID || pid == ksceKernelSysrootGetShellPid()) ret = VWA_KERR_ARGS;
+  else if ((ret = ksceKernelGetProcessInfo(pid, &pi)) >= 0) ret = ksceAppMgrKillProcess(pid);
   EXIT_SYSCALL(state);
   return ret;
 }

@@ -3,7 +3,7 @@
 #define VWAGENT_H
 
 #define VWA_VERSION_STR "0.4.0"
-#define VWA_KERNEL_API  8
+#define VWA_KERNEL_API  9
 #ifndef VWA_BUILD_ID
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
 #endif
@@ -80,6 +80,10 @@ typedef struct VwaFbDiag {
   int ppid[VWA_FBDIAG_PIDS];
   unsigned int nent;
   VwaFbDiagEnt ent[VWA_FBDIAG_ENTS];
+  /* (API 9) ksceKernelGetProcessStatus(pids[i]): the return code and the status bits (0 if it failed). An app the
+   * system auto-suspends (no input for ~2 min) keeps its process, frozen, while AppMgr stops listing it. */
+  int pstatus_ret[VWA_FBDIAG_PIDS];
+  int pstatus[VWA_FBDIAG_PIDS];
 } VwaFbDiag;
 
 /* Syscalls exported by vwagent.skprx (library vwagent_user). All return <0 on error. */
@@ -131,5 +135,8 @@ int vwaKTouchRecGet(void *dst, unsigned int size);
 int vwaKInfo(VwaKInfo *out);
 /* (API 8) Fill d (d->size, d->npids and d->pids set by the caller). Reads only. */
 int vwaKFbDiag(VwaFbDiag *d);
+/* (API 9) End an app process that AppMgr no longer lists (an auto-suspended app: sceAppMgrDestroy* cannot reach
+ * it). Refuses the kernel, SceShell and processes that do not exist. ksceAppMgrKillProcess. */
+int vwaKKillProcess(int pid);
 
 #endif

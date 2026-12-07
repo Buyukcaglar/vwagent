@@ -426,7 +426,7 @@ static void h_fbdiag(Sess *s, char *arg) {
  * Consistency (AG06): the first read fixes the owner pid, width, height, pitch and format; every later read
  * is made with VWA_FB_EXPECT, so the kernel refuses a read from another owner or geometry instead of mixing
  * them. A buffer flip of the same owner (base/vblank change) between strips is reported as "mixed" frames. */
-typedef struct { int pid; unsigned int w, h, pitch, fmt; } FbId;
+typedef struct { int pid; unsigned int w, h, pitch, fmt, layer; } FbId;   /* layer: VWA_FB_LAYER_* (API 10) */
 
 static int fb_read(const FbId *id, int expect, unsigned int x0, unsigned int y0, unsigned int cols, unsigned int rows,
                    void *dst, unsigned int cap, VwaFbInfo *used) {
@@ -434,6 +434,7 @@ static int fb_read(const FbId *id, int expect, unsigned int x0, unsigned int y0,
   memset(&q, 0, sizeof(q));
   q.size = sizeof(q);
   q.x0 = x0; q.y0 = y0; q.cols = cols; q.rows = rows;
+  q.layer = id->layer;
   if (expect) {
     q.flags = VWA_FB_EXPECT;
     q.expect_pid = id->pid; q.expect_w = id->w; q.expect_h = id->h; q.expect_pitch = id->pitch; q.expect_fmt = id->fmt;
@@ -473,7 +474,7 @@ static void h_screenshot(Sess *s, char *arg) {
   unsigned int row = fi.width * 4, strip;
   char *buf = strip_alloc(&uid, row, fi.height, 0, &strip);
   if (!buf) { sess_reply(s, "ERR out of memory"); return; }
-  FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat};
+  FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat, VWA_FB_LAYER_AUTO};
   char tid[32];
   titleid_of_pid(fi.pid, tid, sizeof(tid));
   VwaFbInfo used;
@@ -501,27 +502,97 @@ static void h_screenshot(Sess *s, char *arg) {
   block_free(uid);
 }
 
-/* capture [X Y W H] [step N]: region (default: whole screen), every Nth pixel and row (1..16).
- * OK <n> {header}  + n bytes  + "END {...}" or "END ERR <code> ..." */
+/* The geometry and owner of one display layer, without reading more than a pixel. */
+static int fb_probe(unsigned int layer, VwaFbInfo *out) {
+  FbId any = {0, 0, 0, 0, 0, layer};
+  unsigned char px[4];
+  int r = fb_read(&any, 0, 0, 0, 1, 1, px, sizeof(px), out);
+  return r == 4 ? 0 : r < 0 ? r : VWA_KERR_GEOMETRY;
+}
+
+/* SceShell's layer (A8B8G8R8, straight alpha) over the app's, in place. */
+static void blend_over(uint32_t *dst, const uint32_t *top, uint32_t n) {
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t t = top[i], a = t >> 24;
+    if (!a) continue;
+    if (a == 255) { dst[i] = t | 0xFF000000u; continue; }
+    uint32_t d = dst[i], o = 0xFF000000u;
+    for (int sh = 0; sh < 24; sh += 8) {
+      uint32_t c = (((t >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a) + 127) / 255;
+      o |= c << sh;
+    }
+    dst[i] = o;
+  }
+}
+
+typedef struct {
+  FbId id, ovl_id;
+  int ovl;                      /* top: SceShell's layer is read and blended */
+  uint32_t x, y, w;
+  char *buf, *sbuf;             /* app strip, shell strip (rows_per rows each) */
+  unsigned int vb_first, vb_last, base_first, flips, strips, ovl_vb_first, ovl_vb_last, ovl_pixels;
+} Cap;
+
+/* Read n rows from row y of the region (both layers for top) into c->buf. */
+static int cap_read(Cap *c, uint32_t y, uint32_t n) {
+  VwaFbInfo used;
+  int got = fb_read(&c->id, 1, c->x, c->y + y, c->w, n, c->buf, n * c->w * 4, &used);
+  if (got != (int)(n * c->w * 4)) return got < 0 ? got : VWA_KERR_GEOMETRY;
+  if (!c->strips++) { c->vb_first = used.vblankcount; c->base_first = used.base; }
+  else if (used.base != c->base_first) c->flips++;
+  c->vb_last = used.vblankcount;
+  if (!c->ovl) return 0;
+  got = fb_read(&c->ovl_id, 1, c->x, c->y + y, c->w, n, c->sbuf, n * c->w * 4, &used);
+  if (got != (int)(n * c->w * 4)) return got < 0 ? got : VWA_KERR_GEOMETRY;
+  if (c->strips == 1) c->ovl_vb_first = used.vblankcount;
+  c->ovl_vb_last = used.vblankcount;
+  const uint32_t *t = (const uint32_t *)c->sbuf;
+  for (uint32_t i = 0; i < n * c->w; i++) if (t[i] >> 24) c->ovl_pixels++;
+  blend_over((uint32_t *)c->buf, t, n * c->w);
+  return 0;
+}
+
+/* capture [X Y W H] [step N] [layer auto|app|shell|top]: region (default: whole screen), every Nth pixel and row
+ * (1..16). layer (API 10): auto = the app's layer if there is one, else SceShell's (the pre-API-10 view); app,
+ * shell = that layer alone; top = what the display shows: SceShell's layer (its dialogs, notifications, menus)
+ * blended over the app's by its alpha. OK <n> {header}  + n bytes  + "END {...}" or "END ERR <code> ..." */
+#define CAP_USAGE "ERR usage: capture [X Y W H] [step N] [layer auto|app|shell|top]"
 static void h_capture(Sess *s, char *arg) {
-  uint32_t v[4], step = 1;
-  int nv = 0;
+  uint32_t v[4], step = 1, layer = VWA_FB_LAYER_AUTO;
+  int nv = 0, top = 0;
   char tok[16];
   const char *p = arg;
   int tl;
   while ((tl = tok_next(&p, tok, sizeof(tok))) != 0) {
-    if (tl < 0) { sess_reply(s, "ERR usage: capture [X Y W H] [step N]"); return; }
+    if (tl < 0) { sess_reply(s, CAP_USAGE); return; }
     if (!strcmp(tok, "step")) {
       if (tok_next(&p, tok, sizeof(tok)) <= 0 || parse_uint(tok, 16, &step) < 0 || !step) { sess_reply(s, "ERR step is 1..16"); return; }
       continue;
     }
-    if (nv >= 4 || parse_uint(tok, 4096, &v[nv]) < 0) { sess_reply(s, "ERR usage: capture [X Y W H] [step N]"); return; }
+    if (!strcmp(tok, "layer")) {
+      if (tok_next(&p, tok, sizeof(tok)) <= 0) { sess_reply(s, CAP_USAGE); return; }
+      if (!strcmp(tok, "auto")) layer = VWA_FB_LAYER_AUTO;
+      else if (!strcmp(tok, "app")) layer = VWA_FB_LAYER_APP;
+      else if (!strcmp(tok, "shell")) layer = VWA_FB_LAYER_SHELL;
+      else if (!strcmp(tok, "top")) { layer = VWA_FB_LAYER_APP; top = 1; }
+      else { sess_reply(s, CAP_USAGE); return; }
+      continue;
+    }
+    if (nv >= 4 || parse_uint(tok, 4096, &v[nv]) < 0) { sess_reply(s, CAP_USAGE); return; }
     nv++;
   }
-  if (nv != 0 && nv != 4) { sess_reply(s, "ERR usage: capture [X Y W H] [step N]"); return; }
-  VwaFbInfo fi;
-  if (fb_info(&fi) < 0) { sess_reply(s, "ERR E_NO_FB no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
+  if (nv != 0 && nv != 4) { sess_reply(s, CAP_USAGE); return; }
+  if (layer != VWA_FB_LAYER_AUTO && (!agent_kernel_ok() || g_kinfo.api < 10)) {
+    sess_reply(s, "ERR E_UNSUPPORTED capture layers need kernel API 10");
+    return;
+  }
+  VwaFbInfo fi, sfi;
+  int fr = layer == VWA_FB_LAYER_AUTO ? fb_info(&fi) : fb_probe(layer, &fi);
+  if (top && fr < 0) { top = 0; layer = VWA_FB_LAYER_SHELL; fr = fb_probe(layer, &fi); }   /* no app: SceShell alone */
+  if (fr < 0) { sess_reply(s, "ERR E_NO_FB no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
   if (!fi.width || !fi.height || fi.width > 4096 || fi.height > 4096) { sess_reply(s, "ERR E_FB_GEOMETRY bad framebuffer size"); return; }
+  int ovl = top && fb_probe(VWA_FB_LAYER_SHELL, &sfi) == 0 && sfi.pid != fi.pid && sfi.width == fi.width &&
+            sfi.height == fi.height && sfi.pixelformat == fi.pixelformat;
   uint32_t x = 0, y = 0, w = fi.width, h = fi.height;
   if (nv == 4) { x = v[0]; y = v[1]; w = v[2]; h = v[3]; }
   if (!w || !h || x >= fi.width || y >= fi.height || w > fi.width - x || h > fi.height - y) {
@@ -530,75 +601,69 @@ static void h_capture(Sess *s, char *arg) {
   }
   uint32_t ow = (w + step - 1) / step, oh = (h + step - 1) / step, orow = ow * 4;
   uint32_t total = orow * oh;
-  /* strip buffer: whole ROI rows (step 1) or one ROI row at a time (step > 1) + an output row */
-  uint32_t rows_per = 1;
+  /* strip buffers: whole ROI rows (step 1) or one ROI row at a time (step > 1), twice for top, + an output row */
+  uint32_t rows_per = 1, nbuf = ovl ? 2 : 1;
   SceUID uid;
-  char *buf = step == 1 ? strip_alloc(&uid, w * 4, h, orow, &rows_per) : block_alloc(&uid, w * 4 + orow);
-  if (!buf) { sess_reply(s, "ERR out of memory"); return; }
-  char *obuf = buf + rows_per * w * 4;
-  FbId id = {fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat};
-  VwaFbInfo used;
+  char *mem = step == 1 ? strip_alloc(&uid, w * 4 * nbuf, h, orow, &rows_per) : block_alloc(&uid, w * 4 * nbuf + orow);
+  if (!mem) { sess_reply(s, "ERR out of memory"); return; }
+  Cap c;
+  memset(&c, 0, sizeof(c));
+  c.id = (FbId){fi.pid, fi.width, fi.height, fi.pitch, fi.pixelformat, layer};
+  if (ovl) c.ovl_id = (FbId){sfi.pid, sfi.width, sfi.height, sfi.pitch, sfi.pixelformat, VWA_FB_LAYER_SHELL};
+  c.ovl = ovl; c.x = x; c.y = y; c.w = w;
+  c.buf = mem;
+  c.sbuf = mem + rows_per * w * 4;
+  char *obuf = mem + rows_per * w * 4 * nbuf;
   /* first read before the header: an error here is a plain ERR line */
   uint32_t n0 = step == 1 ? (h < rows_per ? h : rows_per) : 1;
-  int got = fb_read(&id, 1, x, y, w, n0, buf, n0 * w * 4, &used);
-  if (got != (int)(n0 * w * 4)) {
-    sess_reply(s, "ERR %s framebuffer read 0x%08x", fb_err_name(got), got);
+  int err = cap_read(&c, 0, n0);
+  if (err) {
+    sess_reply(s, "ERR %s framebuffer read 0x%08x", fb_err_name(err), err);
     block_free(uid);
     return;
   }
-  unsigned int vb_first = used.vblankcount, vb_last = used.vblankcount, base_first = used.base, flips = 0, strips = 1;
   char tid[32];
   titleid_of_pid(fi.pid, tid, sizeof(tid));
+  static const char *const lname[] = {"auto", "app", "shell"};
   if (sess_reply(s, "OK %u {\"w\":%u,\"h\":%u,\"x\":%u,\"y\":%u,\"rw\":%u,\"rh\":%u,\"step\":%u,\"ow\":%u,\"oh\":%u,\"format\":%u,"
-                    "\"pid\":%d,\"pitch\":%u,\"foreground\":\"%s\",\"vblank\":%u,\"base\":\"0x%08x\"}",
-                 total, fi.width, fi.height, x, y, w, h, step, ow, oh, fi.pixelformat, fi.pid, fi.pitch, tid, used.vblankcount,
-                 used.base) < 0) { block_free(uid); s->quit = 1; return; }
+                    "\"pid\":%d,\"pitch\":%u,\"foreground\":\"%s\",\"vblank\":%u,\"base\":\"0x%08x\",\"layer\":\"%s\","
+                    "\"overlay_pid\":%d}",
+                 total, fi.width, fi.height, x, y, w, h, step, ow, oh, fi.pixelformat, fi.pid, fi.pitch, tid, c.vb_first,
+                 c.base_first, top ? "top" : lname[layer], ovl ? sfi.pid : 0) < 0) { block_free(uid); s->quit = 1; return; }
   uint32_t sent = 0;
-  int err = 0;
-  const char *ecode = "";
   if (step == 1) {
     for (uint32_t r = 0; r < h;) {
       uint32_t n = h - r < rows_per ? h - r : rows_per;
-      if (r) {
-        got = fb_read(&id, 1, x, y + r, w, n, buf, n * w * 4, &used);
-        if (got != (int)(n * w * 4)) { err = got; ecode = fb_err_name(got); break; }
-        strips++;
-        if (used.base != base_first) flips++;
-        vb_last = used.vblankcount;
-      }
-      if (sess_send_raw(s, buf, n * w * 4) < 0) { s->quit = 1; block_free(uid); return; }
+      if (r && (err = cap_read(&c, r, n)) != 0) break;
+      if (sess_send_raw(s, c.buf, n * w * 4) < 0) { s->quit = 1; block_free(uid); return; }
       sent += n * w * 4;
       r += n;
     }
   } else {
     for (uint32_t oy = 0; oy < oh; oy++) {
-      if (oy) {
-        got = fb_read(&id, 1, x, y + oy * step, w, 1, buf, w * 4, &used);
-        if (got != (int)(w * 4)) { err = got; ecode = fb_err_name(got); break; }
-        strips++;
-        if (used.base != base_first) flips++;
-        vb_last = used.vblankcount;
-      }
-      for (uint32_t ox = 0; ox < ow; ox++) memcpy(obuf + ox * 4, buf + ox * step * 4, 4);
+      if (oy && (err = cap_read(&c, oy * step, 1)) != 0) break;
+      for (uint32_t ox = 0; ox < ow; ox++) memcpy(obuf + ox * 4, c.buf + ox * step * 4, 4);
       if (sess_send_raw(s, obuf, orow) < 0) { s->quit = 1; block_free(uid); return; }
       sent += orow;
     }
   }
+  char t[256];
   if (err) {
     /* keep the framing: pad to the announced length, then say the capture failed */
-    memset(buf, 0, rows_per * w * 4);
+    memset(c.buf, 0, rows_per * w * 4);
     while (sent < total) {
       uint32_t n = total - sent < rows_per * w * 4 ? total - sent : rows_per * w * 4;
-      if (sess_send_raw(s, buf, n) < 0) { s->quit = 1; block_free(uid); return; }
+      if (sess_send_raw(s, c.buf, n) < 0) { s->quit = 1; block_free(uid); return; }
       sent += n;
     }
-    char t[200];
-    int n = snprintf(t, sizeof(t), "END ERR %s 0x%08x {\"strips_ok\":%u,\"vblank_first\":%u}\n", ecode, err, strips, vb_first);
+    int n = snprintf(t, sizeof(t), "END ERR %s 0x%08x {\"strips_ok\":%u,\"vblank_first\":%u}\n", fb_err_name(err), err,
+                     c.strips, c.vb_first);
     sess_send_raw(s, t, n);
   } else {
-    char t[200];
-    int n = snprintf(t, sizeof(t), "END {\"ok\":true,\"strips\":%u,\"vblank_first\":%u,\"vblank_last\":%u,\"flips\":%u,\"mixed\":%s}\n",
-                     strips, vb_first, vb_last, flips, (flips || vb_first != vb_last) ? "true" : "false");
+    int n = snprintf(t, sizeof(t), "END {\"ok\":true,\"strips\":%u,\"vblank_first\":%u,\"vblank_last\":%u,\"flips\":%u,\"mixed\":%s,"
+                     "\"overlay_pixels\":%u,\"overlay_vblank\":[%u,%u]}\n",
+                     c.strips, c.vb_first, c.vb_last, c.flips, (c.flips || c.vb_first != c.vb_last) ? "true" : "false",
+                     c.ovl_pixels, c.ovl_vb_first, c.ovl_vb_last);
     sess_send_raw(s, t, n);
   }
   block_free(uid);

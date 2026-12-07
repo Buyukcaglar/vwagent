@@ -67,9 +67,10 @@ static unsigned int scetouch_nid_get(void) {
 }
 
 /* ---------------- framebuffer ---------------- */
-static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) {
+static int get_fb_layer(SceDisplayFrameBufInfo *fi, int *head_out, unsigned int layer) {
   int head = ksceDisplayGetPrimaryHead();
-  for (int index = 0; index < 2; index++) {
+  int first = layer == VWA_FB_LAYER_SHELL ? 1 : 0, last = layer == VWA_FB_LAYER_APP ? 0 : 1;
+  for (int index = first; index <= last; index++) {
     __builtin_memset(fi, 0, sizeof(*fi));
     fi->size = sizeof(*fi);
     if (ksceDisplayGetProcFrameBufInternal(-1, head, index, fi) >= 0 && fi->framebuf.base) {
@@ -79,6 +80,8 @@ static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) {
   }
   return -1;
 }
+
+static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) { return get_fb_layer(fi, head_out, VWA_FB_LAYER_AUTO); }
 
 static void fill_info(VwaFbInfo *o, const SceDisplayFrameBufInfo *fi, int head) {
   __builtin_memset(o, 0, sizeof(*o));
@@ -254,9 +257,12 @@ int vwaKFbReadEx(const VwaFbReq *ureq, void *dst, unsigned int dst_size, VwaFbIn
   SceDisplayFrameBufInfo fi;
   int head = 0;
   __builtin_memset(&req, 0, sizeof(req));
-  if (ksceKernelCopyFromUser(&req, ureq, sizeof(req)) < 0 || req.size != sizeof(req)) { ret = VWA_KERR_ARGS; goto out_nolock; }
+  if (ksceKernelCopyFromUser(&req, ureq, sizeof(req)) < 0 || req.size != sizeof(req) || req.layer > VWA_FB_LAYER_SHELL) {
+    ret = VWA_KERR_ARGS;
+    goto out_nolock;
+  }
   ksceKernelLockFastMutex(&fb_mtx);
-  if (get_fb(&fi, &head) < 0) ret = VWA_KERR_NOFB;
+  if (get_fb_layer(&fi, &head, req.layer) < 0) ret = VWA_KERR_NOFB;
   else if ((req.flags & VWA_FB_EXPECT) &&
            (fi.pid != req.expect_pid || fi.framebuf.width != req.expect_w || fi.framebuf.height != req.expect_h ||
             fi.framebuf.pitch != req.expect_pitch || fi.framebuf.pixelformat != req.expect_fmt))
@@ -353,6 +359,10 @@ int vwaKSetButtons(unsigned int buttons, unsigned int ms) {
     g.start_wide = (uint64_t)ksceKernelGetSystemTimeWide();
     g.start_low = ksceKernelGetSystemTimeLow();
     vg_publish(&btn, &g);
+    /* (API 10) count an injected press as user activity, like a real one and like vwaKTouch: an app that sees no
+     * activity is suspended by the system after a few minutes (seen 2026-12-07), so a test driven only by
+     * injected input lost its app. The plugin's DISABLE_AUTO_SUSPEND ticks from SceShell did not prevent it. */
+    ksceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
   }
   int ret = ctrl_ok;
   ksceKernelUnlockFastMutex(&ctrl_mtx);

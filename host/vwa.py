@@ -638,13 +638,17 @@ class Agent:
             raise CaptureError(f"screenshot payload {len(data)} != {info['w']}x{info['h']}x4")
         return info, data
 
-    def capture(self, x=None, y=None, w=None, h=None, step=1):
+    def capture(self, x=None, y=None, w=None, h=None, step=1, layer=None):
         """Region capture (agent 0.4.0): returns (header, RGBA bytes of ow x oh pixels, end trailer). The header
         is checked against the payload length; the trailer says whether all strips came from one owner and
-        geometry (otherwise CaptureError) and whether buffer flips happened in between ("mixed")."""
+        geometry (otherwise CaptureError) and whether buffer flips happened in between ("mixed").
+        layer (kernel API 10): "app" or "shell" for that display layer alone, "top" for SceShell's layer (its
+        dialogs, notifications, menus) blended over the app's; None/"auto" is the agent's default."""
         if self.probe() < 2:
             raise CaptureError("capture needs agent 0.4.0")
-        line = "capture" + (f" {x} {y} {w} {h}" if x is not None else "") + (f" step {step}" if step != 1 else "")
+        if layer not in (None, "auto", "app", "shell", "top"):
+            raise ValueError(f"layer {layer!r}: auto, app, shell or top")
+        line = "capture" + (f" {x} {y} {w} {h}" if x is not None else "") + (f" step {step}" if step != 1 else "")             + (f" layer {layer}" if layer else "")
         with self._lock:
             return self._capture(line)
 

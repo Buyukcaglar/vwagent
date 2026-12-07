@@ -3,7 +3,7 @@
 #define VWAGENT_H
 
 #define VWA_VERSION_STR "0.4.0"
-#define VWA_KERNEL_API  9
+#define VWA_KERNEL_API  10
 #ifndef VWA_BUILD_ID
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
 #endif
@@ -38,8 +38,15 @@ typedef struct VwaFbReq {
   unsigned int flags;    /* VWA_FB_EXPECT */
   int expect_pid;
   unsigned int expect_w, expect_h, expect_pitch, expect_fmt;
+  unsigned int layer;    /* (API 10) VWA_FB_LAYER_*: which display layer to read */
 } VwaFbReq;
 #define VWA_FB_EXPECT 1
+/* SceDisplay layers of the primary head (ksceDisplayGetProcFrameBufInternal(-1, head, index)): index 0 is the app's
+ * framebuffer, index 1 SceShell's. SceShell draws its dialogs (crash dialog, notifications, quick menu) in its own
+ * layer while an app is in front; the display shows both. AUTO is the pre-API-10 choice: index 0, else index 1. */
+#define VWA_FB_LAYER_AUTO  0
+#define VWA_FB_LAYER_APP   1
+#define VWA_FB_LAYER_SHELL 2
 
 /* (API 7) identity of the kernel module and the platform it runs on */
 typedef struct VwaKInfo {

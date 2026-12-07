@@ -464,7 +464,9 @@ class Agent:
         return r
 
     def close(self, titleid="", wait=10):
-        """Close one app (or all); waits until it is gone from the running list and the screen."""
+        """Close one app (or all); waits until it is gone from the running list and the screen. Agents with
+        kernel API 8 also wait (up to 10 s) for the app's process to exit before replying, so its files are free;
+        "OK closed (pid ... still exiting ...)" means it had not exited by then."""
         running = self.running()
         if (titleid and titleid not in running) or (not titleid and not running):
             return "nothing to close"

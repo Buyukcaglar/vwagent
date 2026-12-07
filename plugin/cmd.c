@@ -667,10 +667,34 @@ static void h_close(Sess *s, char *arg) {
   const char *p = arg;
   int n = tok_next(&p, tid, sizeof(tid));
   if (n < 0 || (n > 0 && !titleid_ok(tid)) || tok_next(&p, x, sizeof(x)) != 0) { sess_reply(s, "ERR usage: close [TITLEID]"); return; }
+  /* AppMgr accepts the request at once; the process exits later (seen: a file of the app still in use for a few
+   * seconds after "closed"). With kernel API 8, wait up to 10 s for the processes to be gone. */
+  VwaFbDiag d;
+  memset(&d, 0, sizeof(d));
+  d.size = sizeof(d);
+  SceInt32 ids[16];
+  int cnt = sceAppMgrGetRunningAppIdListForShell(ids, 16);
+  for (int i = 0; i < cnt && i < 16 && d.npids < VWA_FBDIAG_PIDS; i++) {
+    SceUID pid = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
+    char name[32] = {0};
+    if (pid > 0 && (!n || (sceAppMgrGetNameById(pid, name) >= 0 && !strcmp(name, tid)))) d.pids[d.npids++] = pid;
+  }
   int r = n ? sceAppMgrDestroyAppByName(tid) : sceAppMgrDestroyOtherApp();
   alog("close %s -> 0x%08x", n ? tid : "(all)", r);
-  if (r < 0) sess_reply(s, "ERR close 0x%08x", r);
-  else sess_reply(s, "OK closed");
+  if (r < 0) { sess_reply(s, "ERR close 0x%08x", r); return; }
+  if (!d.npids || !agent_kernel_ok() || g_kinfo.api < 8) { sess_reply(s, "OK closed"); return; }
+  int alive = 0;
+  for (int t = 0; t < 100; t++) {
+    if (vwaKFbDiag(&d) < 0) { alive = 0; break; }
+    alive = 0;
+    for (unsigned int i = 0; i < d.npids; i++) if (d.proc_ret[i] >= 0) alive = d.pids[i];
+    if (!alive) break;
+    sceKernelDelayThread(100 * 1000);
+  }
+  if (alive) {
+    alog("close %s: pid 0x%x still exiting after 10 s", n ? tid : "(all)", alive);
+    sess_reply(s, "OK closed (pid 0x%x still exiting after 10 s)", alive);
+  } else sess_reply(s, "OK closed");
 }
 
 static void h_uri(Sess *s, char *arg) {

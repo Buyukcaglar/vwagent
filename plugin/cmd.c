@@ -501,7 +501,7 @@ static int cap_read(Cap *c, uint32_t y, uint32_t n) {
 static int view_open(Cap *c, int want_top, VwaFbInfo *fi) {
   memset(c, 0, sizeof(*c));
   unsigned int layer = want_top && agent_kernel_ok() && g_kinfo.api >= 11 ? VWA_FB_LAYER_TOP : VWA_FB_LAYER_AUTO;
-  int r = layer == VWA_FB_LAYER_TOP ? fb_probe(layer, fi) : fb_info(fi);
+  int r = fb_info(fi);   /* the same framebuffer TOP's base is (AUTO's choice) */
   if (r < 0) return r;
   c->id = (FbId){fi->pid, fi->width, fi->height, fi->pitch, fi->pixelformat, layer};
   return 0;
@@ -585,7 +585,7 @@ static void h_capture(Sess *s, char *arg) {
     return;
   }
   VwaFbInfo fi;
-  int fr = layer == VWA_FB_LAYER_AUTO ? fb_info(&fi) : fb_probe(layer, &fi);
+  int fr = layer == VWA_FB_LAYER_AUTO || layer == VWA_FB_LAYER_TOP ? fb_info(&fi) : fb_probe(layer, &fi);
   if (fr < 0) { sess_reply(s, "ERR E_NO_FB no framebuffer (kernel module %s)", agent_kernel_ok() ? "ok" : "missing"); return; }
   if (!fi.width || !fi.height || fi.width > 4096 || fi.height > 4096) { sess_reply(s, "ERR E_FB_GEOMETRY bad framebuffer size"); return; }
   uint32_t x = 0, y = 0, w = fi.width, h = fi.height;

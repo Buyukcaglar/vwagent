@@ -67,6 +67,7 @@ static unsigned int scetouch_nid_get(void) {
 }
 
 /* ---------------- framebuffer ---------------- */
+/* Returns the index (0 app layer, 1 SceShell's) of the framebuffer found, or -1. */
 static int get_fb_layer(SceDisplayFrameBufInfo *fi, int *head_out, unsigned int layer) {
   int head = ksceDisplayGetPrimaryHead();
   int first = layer == VWA_FB_LAYER_SHELL ? 1 : 0, last = layer == VWA_FB_LAYER_APP ? 0 : 1;
@@ -75,13 +76,13 @@ static int get_fb_layer(SceDisplayFrameBufInfo *fi, int *head_out, unsigned int 
     fi->size = sizeof(*fi);
     if (ksceDisplayGetProcFrameBufInternal(-1, head, index, fi) >= 0 && fi->framebuf.base) {
       *head_out = head;
-      return 0;
+      return index;
     }
   }
   return -1;
 }
 
-static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) { return get_fb_layer(fi, head_out, VWA_FB_LAYER_AUTO); }
+static int get_fb(SceDisplayFrameBufInfo *fi, int *head_out) { return get_fb_layer(fi, head_out, VWA_FB_LAYER_AUTO) < 0 ? -1 : 0; }
 
 static void fill_info(VwaFbInfo *o, const SceDisplayFrameBufInfo *fi, int head) {
   __builtin_memset(o, 0, sizeof(*o));
@@ -302,15 +303,16 @@ int vwaKFbReadEx(const VwaFbReq *ureq, void *dst, unsigned int dst_size, VwaFbIn
     goto out_nolock;
   }
   ksceKernelLockFastMutex(&fb_mtx);
-  /* TOP: the app's layer with SceShell's over it, or SceShell's alone when there is no app layer */
+  /* TOP: the framebuffer AUTO picks (the pre-API-10 choice, unchanged), and only when that is the app's layer
+   * SceShell's layer over it. At home and on the lock screen this makes exactly the calls of AUTO. (Builds that
+   * queried the layers differently there powered the console off three times right after an A/B update,
+   * 2026-12-07; never reproduced otherwise, cause not found.) */
   SceDisplayFrameBufInfo ofi;
   int have_ovl = 0, ohead = 0;
   unsigned int opx = 0;
-  int got = req.layer == VWA_FB_LAYER_TOP ? get_fb_layer(&fi, &head, VWA_FB_LAYER_APP) : get_fb_layer(&fi, &head, req.layer);
-  if (req.layer == VWA_FB_LAYER_TOP) {
-    if (got < 0) got = get_fb_layer(&fi, &head, VWA_FB_LAYER_SHELL);
-    else have_ovl = get_fb_layer(&ofi, &ohead, VWA_FB_LAYER_SHELL) == 0 && ofi.pid != fi.pid;
-  }
+  int got = get_fb_layer(&fi, &head, req.layer == VWA_FB_LAYER_TOP ? VWA_FB_LAYER_AUTO : req.layer);
+  if (req.layer == VWA_FB_LAYER_TOP && got == 0)
+    have_ovl = get_fb_layer(&ofi, &ohead, VWA_FB_LAYER_SHELL) == 1 && ofi.pid != fi.pid;
   if (got < 0) ret = VWA_KERR_NOFB;
   else if ((req.flags & VWA_FB_EXPECT) &&
            (fi.pid != req.expect_pid || fi.framebuf.width != req.expect_w || fi.framebuf.height != req.expect_h ||

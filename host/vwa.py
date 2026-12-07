@@ -4,7 +4,7 @@
   python vwa.py [--host <vita-ip>] [--key ID:HEX | --key-file F] <command> [args]
 
   ping | hello | state | stats | caps | screenshot [out.png] | capture X Y W H [step] [out.png] [--layer top|app|shell|auto]
-  launch TITLEID [keep] | close [TITLEID] | running
+  launch TITLEID [keep] | close [TITLEID] | running | dialog [dismiss]
   press BUTTONS [ms] | hold BUTTONS ms | release | keepawake [1 | 0 force]
   screen on|off | screen-hold SECONDS   (screen-on lease; leases from all clients only extend)
   touch X Y [ms] | swipe X0 Y0 X1 Y1 [ms] [hold] | locked | unlock     (screen pixels 960x544)
@@ -470,6 +470,50 @@ class Agent:
         st = st or self.state()
         return st.get("foreground") if st.get("foreground_state") == "crashed" else None
 
+    # SceShell's standard message box (960x544): the crash dialog ("An error has occurred ...") and the boot-time
+    # "did not power off correctly" message share it: a dark panel at (101..858, 53..490) with OK at (480, 438).
+    # Sampled on the console 2026-12-07; the home screen and the lock screen match none of the points.
+    DIALOG_PANEL = (37, 40, 45)
+    DIALOG_SAMPLES = ((110, 62), (480, 62), (850, 62), (140, 300), (820, 300), (110, 480), (480, 480), (850, 480))
+    DIALOG_OK = (((330, 438), (630, 438)), (39, 41, 46))   # points of the OK button, its colour
+
+    @staticmethod
+    def dialog_match(rows, ok_row):
+        """True if the sampled pixels (lists of (r, g, b)) are SceShell's message box."""
+        near = lambda p, q: all(abs(a - b) <= 6 for a, b in zip(p, q))
+        return all(near(p, Agent.DIALOG_PANEL) for r in rows for p in r) and             all(near(p, Agent.DIALOG_OK[1]) for p in ok_row)
+
+    def system_dialog(self):
+        """True if SceShell's standard message box is on screen (a crash dialog, or a system message such as
+        "did not power off correctly" over the home screen), which `state` cannot tell. Needs captures that show
+        SceShell's layer (kernel API 11 for dialogs over an app; any version over the home screen). The display
+        must be on to see a current picture."""
+        def at(x, y):
+            hdr, px, end = self.capture(x, y, 1, 1)
+            return tuple(px[:3])
+        try:
+            panel = [at(x, y) for x, y in self.DIALOG_SAMPLES[:2]]
+            if not self.dialog_match([panel], []):   # two pixels settle the common case (no dialog)
+                return False
+            return self.dialog_match([[at(x, y) for x, y in self.DIALOG_SAMPLES]], [at(x, y) for x, y in self.DIALOG_OK[0]])
+        except CaptureError:
+            return False
+
+    def dismiss_dialog(self, wait=5):
+        """Press OK on SceShell's message box (screen on first: a touch on a dark screen only wakes it).
+        Returns True if a dialog was dismissed, False if none was showing."""
+        self.raw("screen on")
+        time.sleep(1.0)
+        if not self.system_dialog():
+            return False
+        self.touch(*self.CRASH_OK_XY)
+        deadline = time.monotonic() + wait
+        while self.system_dialog():
+            if time.monotonic() > deadline:
+                raise CompletionTimeout(f"system dialog still showing {wait} s after touching OK")
+            time.sleep(0.5)
+        return True
+
     def suspended(self, st=None):
         """Titles of apps the system auto-suspended (no input for ~2 min): their process is frozen, AppMgr no
         longer lists them and the screen shows SceShell's black frame. `close` ends them (kernel API 9)."""
@@ -759,6 +803,10 @@ class Agent:
         for _ in range(10):
             time.sleep(0.5)
             if not self.lock_screen_showing():
+                # twice, a second apart: the peel animation can pass through dark frames
+                if self.system_dialog() and (time.sleep(1.0) or self.system_dialog()):
+                    print("vwa: note: a SceShell message box is showing (vwa.py dialog / Agent.dismiss_dialog())",
+                          file=sys.stderr)
                 return True
         raise AgentError("lock screen still showing after the swipe")
 
@@ -1276,6 +1324,11 @@ def main(argv):
             print("note: a crashed app holds the screen under SceShell's crash dialog"
                   + ("" if info.get("overlay_pid") else " (not in this capture: agent kernel API < 10)")
                   + "; `vwa.py close` dismisses it.")
+    elif cmd == "dialog":
+        if args and args[0] == "dismiss":
+            print("dismissed" if a.dismiss_dialog() else "no dialog")
+        else:
+            print("dialog" if a.system_dialog() else "no dialog")
     elif cmd == "capture":
         layer = None
         if "--layer" in args:

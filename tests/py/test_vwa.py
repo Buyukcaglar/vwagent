@@ -96,6 +96,15 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(a.state()["foreground_state"], "home")
         self.assertEqual(a.close("VWCRASH01"), "nothing to close")
 
+    def test_dialog_signature(self):
+        self.c = console()
+        panel, ok = (37, 40, 45), (39, 41, 46)
+        rows = [[panel, (38, 41, 44), panel]] * 3
+        self.assertTrue(vwa.Agent.dialog_match(rows, [ok, ok]))
+        home = [[(13, 31, 140), (12, 30, 138), (97, 135, 104)]] * 3   # home screen pixels at the same points
+        self.assertFalse(vwa.Agent.dialog_match(home, [ok, ok]))
+        self.assertFalse(vwa.Agent.dialog_match(rows, [(211, 254, 255), ok]))
+
     def test_lost_error_reply_is_confirmed_failure(self):
         self.c = console()
         a = agent(self.c)

@@ -109,8 +109,9 @@ class Agent04State:
 
 
 class Console:
-    def __init__(self, quota=64 << 20):
+    def __init__(self, quota=64 << 20, ftp_stage=False):
         self.fs = FS(quota)
+        self.ftp_stage, self.ftp_writers = ftp_stage, set()
         self.lock = threading.RLock()
         self.up = False
         self.agent = None           # dict: version, build, proto, api, kernel_ok, healthy_at
@@ -307,10 +308,14 @@ class Console:
                 continue    # binary/handled
             if rep == "__drop__":
                 return
-            c.sendall(rep.encode() + b"\n")
             if rep == "OK rebooting":
+                # Stop accepting work from the previous boot before the client can
+                # observe the reply. Tests set the normal boot quiet period to zero.
+                self.up = False
                 threading.Thread(target=self.power_cycle, args=(0.2,), daemon=True).start()
+                c.sendall(rep.encode() + b"\n")
                 return
+            c.sendall(rep.encode() + b"\n")
 
     def _dispatch(self, c, sess, line):
         a = self.agent
@@ -371,6 +376,7 @@ class Console:
                 nonce, seq = rid.split(".")
                 st.rt[(nonce, int(seq))] = [hashlib.sha256(line.encode()).hexdigest(), "done", rep]
             if rep == "OK rebooting":
+                self.up = False
                 threading.Thread(target=self.power_cycle, args=(0.2,), daemon=True).start()
             return "__drop__"
         return rep
@@ -603,6 +609,7 @@ class FtpSession:
         self.rest = None
         self.rnfr = None
         self.cwd = "/"
+        self.stage = None
 
     @property
     def v4(self):
@@ -627,6 +634,21 @@ class FtpSession:
         return FS.norm(a if a.startswith("/") else self.cwd + "/" + a)
 
     def run(self):
+        try:
+            self._run()
+        finally:
+            self.unstage()
+            self.rf.close()
+            if self.pasv:
+                self.pasv.close()
+
+    def unstage(self):
+        if self.stage:
+            with self.con.fs.lock:
+                self.con.ftp_writers.remove(self.stage[1].casefold())
+                self.stage = None
+
+    def _run(self):
         if self.is_agent and not self.con.agent_up():
             return
         boot = self.con.boot_count
@@ -646,6 +668,8 @@ class FtpSession:
                 self.reply("230 Logged in")
             elif cmd == "FEAT":
                 extra = "\r\n HASH SHA-256*\r\n SITE PUBLISH\r\n SITE HASH\r\n SITE OWN" if self.v4 else ""
+                if self.v4 and self.con.ftp_stage:
+                    extra += "\r\n SITE STAGE\r\n SITE COMMIT"
                 self.reply("211-Features:\r\n SIZE\r\n REST STREAM" + extra + "\r\n211 End")
             elif cmd in ("TYPE", "OPTS", "NOOP", "MODE", "STRU"):
                 self.reply("200 OK")
@@ -694,6 +718,27 @@ class FtpSession:
                 else:
                     fs.mkdirs(p)
                     self.reply(f'257 "{p}" created')
+            elif cmd == "RMD":
+                p = self.path(arg)
+                if p not in fs.dirs or any(k.startswith(p + "/") for k in fs.dirs | fs.files.keys()):
+                    self.reply("550 Directory missing or nonempty")
+                else:
+                    fs.dirs.remove(p)
+                    self.reply("250 Removed")
+            elif cmd == "LIST":
+                p = self.path(arg or ".")
+                if p not in fs.dirs and p != "/":
+                    self.reply("550 Missing directory")
+                    continue
+                self.reply("150 Listing")
+                with self.data() as data:
+                    for k in sorted(fs.dirs | fs.files.keys()):
+                        parent, _, name = k.rpartition("/")
+                        if (parent or "/") == p:
+                            mode = "drwxrwxrwx" if k in fs.dirs else "-rw-rw-rw-"
+                            size = len(fs.files.get(k, b""))
+                            data.sendall(f"{mode} 1 vita vita {size} Jan 01 12:34 {name}\r\n".encode())
+                self.reply("226 Listed")
             elif cmd == "RNFR":
                 p = self.path(arg)
                 if p in fs.files:
@@ -706,9 +751,12 @@ class FtpSession:
                 if not self.rnfr or p in fs.files:      # Vita: rename does not replace
                     self.reply("550 Cannot rename (0x80010011)")
                 else:
-                    self.ev("rename", src=self.rnfr, dst=p)
-                    fs.files[p] = fs.files.pop(self.rnfr)
-                    self.reply("250 Renamed")
+                    if self.ev("rename", src=self.rnfr, dst=p) == "fail":
+                        self.reply("550 Cannot rename")
+                    else:
+                        fs.files[p] = fs.files.pop(self.rnfr)
+                        self.ev("renamed", src=self.rnfr, dst=p)
+                        self.reply("250 Renamed")
                 self.rnfr = None
             elif cmd == "HASH" and self.v4:
                 self.hash(self.path(arg), 0, 0)
@@ -720,6 +768,29 @@ class FtpSession:
                     self.hash(self.path(p), int(o), int(l))
                 elif sub == "PUBLISH":
                     self.publish(*rest.split())
+                elif sub == "STAGE" and self.con.ftp_stage:
+                    token, _, dest = rest.partition(" ")
+                    dest = self.path(dest)
+                    with fs.lock:
+                        if self.stage or dest.casefold() in self.con.ftp_writers:
+                            self.reply("450 Busy")
+                            continue
+                        directory = dest.rsplit("/", 1)[0]
+                        key = dest[1:].encode().lower().replace(b":/", b":") + b"\0"
+                        self.backup = directory + "/.vwa-" + hashlib.sha256(key).hexdigest()[:24] + ".old"
+                        if self.backup in fs.files:
+                            self.reply("550 Recover existing backup first")
+                            continue
+                        self.con.ftp_writers.add(dest.casefold())
+                        h = hashlib.sha256(key + token.encode()).hexdigest()[:24]
+                        part = directory + f"/.vwa-{h}.part"
+                        self.stage = (part, dest)
+                    self.reply("250 " + part)
+                elif sub == "COMMIT" and self.stage:
+                    self.publish(*self.stage, rest)
+                elif sub == "UNSTAGE" and self.con.ftp_stage:
+                    self.unstage()
+                    self.reply("250 Released")
                 elif sub == "OWN":
                     self.reply("200 Ownership token set")
                 else:
@@ -825,7 +896,7 @@ class FtpSession:
         if sha and hashlib.sha256(bytes(fs.files[pa])).hexdigest() != sha:
             self.reply("554 SHA-256 mismatch")
             return
-        old = pb + ".vwaold"
+        old = self.backup if self.stage else pb + ".vwaold"
         had = pb in fs.files
         if had:
             fs.files.pop(old, None)
@@ -840,4 +911,7 @@ class FtpSession:
         fs.files[pb] = fs.files.pop(pa)
         if had:
             fs.files.pop(old, None)
-        self.reply(f"250 Published {pb}")
+        staged = bool(self.stage)
+        self.unstage()
+        self.ev("published", dst=pb)
+        self.reply(f"250 {sha}" if staged else f"250 Published {pb}")

@@ -20,8 +20,8 @@ written alternately), and copies that slot's plugin to ur0:tai/vwagent.suprx bef
 pair goes into the inactive slot and is tried for ONE boot; only after this script has checked the running
 agent's version, build id, kernel API, loader slot and start-up health does it commit. Anything else (no
 answer, wrong identity, unhealthy, a crash) leads back to the known-good slot: by an explicit rollback when
-the agent can be reached, otherwise by the loader itself at the next boot. Every file is written as
-<name>.part, verified (SHA-256 on the console, or read back), then renamed over the target, so the previous
+the agent can be reached, otherwise by the loader itself at the next boot. Every file is staged separately,
+verified (SHA-256 on the console, or read back), then renamed over the target, so the previous
 file stays valid until the new one is complete. Backups of the replaced pair go to host/backups/<UTC stamp>/.
 """
 import contextlib, ftplib, hashlib, io, json, os, sys, time
@@ -464,22 +464,26 @@ class Installer:
             self.log(f"rolled back: slot {rec.pending} dropped; reboot to run slot {new.active}")
 
     def recover(self):
-        """Finish or undo a file replacement that was interrupted between its two renames (X.vwaold left)."""
+        """Recover either publication format through the agent or VitaShell, including after reboot."""
         done = []
-        for dest in (FIX_K, FIX_U) + tuple(slot_path(s, n) for s in "ab" for n in ("vwagent.skprx", "vwagent.suprx")) + \
-                tuple(f"{LDR_DIR}/rec{i}.txt" for i in (0, 1)) + CONFIGS:
-            old, part = dest + ".vwaold", dest + ".part"
-            if not self.exists(old):
-                continue
-            if self.exists(dest):
-                with self.a.ftp() as f:
+        paths = (FIX_K, FIX_U) + tuple(slot_path(s, n) for s in "ab" for n in ("vwagent.skprx", "vwagent.suprx")) + \
+            tuple(f"{LDR_DIR}/rec{i}.txt" for i in (0, 1)) + CONFIGS
+        with self.a.ftp() as f:
+            pending = []
+            for dest in paths:
+                candidates = (dest + ".vwaold", vwa.staged_backup_path(dest))
+                found = [p for p in candidates if vwa.size_if_present(f, p) is not None]
+                if len(found) > 1:
+                    raise InstallError(f"{dest}: both {found[0]} and {found[1]} exist; no files changed")
+                if found:
+                    pending.append((dest, found[0]))
+            for dest, old in pending:
+                if vwa.size_if_present(f, dest) is not None:
                     f.delete(old)
-                done.append(f"{dest}: complete, removed {old}")
-            else:
-                with self.a.ftp() as f:
+                    done.append(f"{dest}: complete, removed {old}")
+                else:
                     f.rename(old, dest)
-                done.append(f"{dest}: put the previous file back from {old} (the new one was not published; "
-                            f"{'its .part is still there' if self.exists(part) else 'no .part left'})")
+                    done.append(f"{dest}: put the previous file back from {old}")
         for d in done:
             self.log("  " + d)
         if not done:

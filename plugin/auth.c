@@ -250,7 +250,7 @@ void auth_list(AuthStore *a, char *out, int cap) {
 }
 
 /* ---- FTP path policy ---- */
-static void norm(const char *in, char *out, int cap) {
+void ftp_normalize(const char *in, char *out, int cap) {
   int n = 0;
   for (const char *p = in; *p && n < cap - 1; p++) {
     char c = *p;
@@ -282,7 +282,7 @@ static const char *const MAINT[] = {"ur0:", "ux0:tai", "ux0:data/vwagent", "os0:
 uint32_t ftp_path_scope(const char *vita_path, int write) {
   char p[600];
   if (strlen(vita_path) >= sizeof(p)) return SC_DENY;
-  norm(vita_path, p, sizeof(p));
+  ftp_normalize(vita_path, p, sizeof(p));
   /* "." / ".." components never reach here (the FTP resolver folds them), but refuse them anyway */
   for (const char *q = p; *q; q++)
     if (*q == '.' && (q == p || q[-1] == '/' || q[-1] == ':') && (q[1] == 0 || q[1] == '/' || (q[1] == '.' && (q[2] == 0 || q[2] == '/'))))

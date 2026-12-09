@@ -300,20 +300,28 @@ static void h_state(Sess *s, char *arg) {
 }
 
 static void h_stats(Sess *s, char *arg) {
-  char b[1536];
+  char b[2048];
   JBuf j;
   jb_init(&j, b, sizeof(b));
   LogStats ls;
   log_stats(&ls);
   vwa_lock(&g_stats.m);
   uint64_t cbi = g_stats.cmd_bytes_in, cbo = g_stats.cmd_bytes_out, fbi = g_stats.ftp_bytes_in, fbo = g_stats.ftp_bytes_out;
+  uint64_t fci = g_stats.ftp_control_in, fco = g_stats.ftp_control_out, fpi = g_stats.ftp_payload_in;
+  uint64_t fpo = g_stats.ftp_payload_out, flo = g_stats.ftp_listing_out, fhb = g_stats.ftp_hashed_bytes;
+  uint64_t fpb = g_stats.ftp_published_bytes, frb = g_stats.ftp_resumed_bytes, fp = g_stats.ftp_publishes;
+  uint64_t stor_us = g_stats.ftp_stor_us, hash_us = g_stats.ftp_hash_us, publish_us = g_stats.ftp_publish_us;
   uint64_t ccs = g_stats.clocks_cmd_sessions, cfs = g_stats.clocks_ftp_sessions;
   vwa_unlock(&g_stats.m);
   jb_add(&j, "{\"uptime_ms\":%llu,\"boot_id\":\"%s\",\"measure\":%s,", now_us() / 1000, g_boot_id, log_measuring() ? "true" : "false");
   jb_add(&j, "\"cmd\":{\"sessions_total\":%u,\"refused\":%u,\"open\":%d,\"lines\":%u,\"bytes_in\":%llu,\"bytes_out\":%llu},",
          g_stats.cmd_sessions_total, g_stats.cmd_refused_sessions, cmd_sessions(), g_stats.cmd_lines, cbi, cbo);
-  jb_add(&j, "\"ftp\":{\"sessions_total\":%u,\"refused\":%u,\"open\":%d,\"commands\":%u,\"bytes_in\":%llu,\"bytes_out\":%llu},",
+  jb_add(&j, "\"ftp\":{\"sessions_total\":%u,\"refused\":%u,\"open\":%d,\"commands\":%u,\"bytes_in\":%llu,\"bytes_out\":%llu,",
          g_stats.ftp_sessions_total, g_stats.ftp_refused_sessions, ftp_sessions(), g_stats.ftp_cmds, fbi, fbo);
+  jb_add(&j, "\"control_in\":%llu,\"control_out\":%llu,\"payload_in\":%llu,\"payload_out\":%llu,\"listing_out\":%llu,"
+            "\"hashed_bytes\":%llu,\"published_bytes\":%llu,\"resumed_bytes\":%llu,\"publishes\":%llu,",
+         fci, fco, fpi, fpo, flo, fhb, fpb, frb, fp);
+  jb_add(&j, "\"stor_us\":%llu,\"hash_us\":%llu,\"publish_us\":%llu},", stor_us, hash_us, publish_us);
   jb_add(&j, "\"cpu_us\":{\"awake\":%llu,\"ftp_listener\":%llu,\"cmd_listener\":%llu,\"main\":%llu,\"cmd_sessions_done\":%llu,"
             "\"ftp_sessions_done\":%llu,\"this_session\":%llu},",
          thread_clocks(g_stats.thid_awake), thread_clocks(g_stats.thid_ftp), thread_clocks(g_stats.thid_cmd),

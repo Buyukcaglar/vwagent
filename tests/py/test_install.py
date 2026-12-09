@@ -2,7 +2,7 @@
 power loss / crash at every step boundary and inside the file replacement. After each fault the simulated
 console must still boot a working agent (or be recoverable through VitaShell's FTP), and re-running the
 documented command must converge. Run: python -m unittest discover -s tests/py -v"""
-import io, json, os, shutil, sys, tempfile, time, unittest
+import ftplib, io, json, os, shutil, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -103,6 +103,38 @@ class Build(Base):
         with self.assertRaises(install.InstallError):
             install.Build(d)
         install.Build(d, allow_dirty=True)
+
+
+class Recovery(Base):
+    def test_staged_backup_layout_matches_agent(self):
+        old = "/ur0:/tai/.vwa-c036294c587af44e10cd768d.old"
+        self.assertEqual(vwa.staged_backup_path(mc.FIX_K), old)
+        self.assertEqual(vwa.staged_backup_path("/ur0://tai/./VWAGENT.skprx"), old)
+        self.assertEqual(vwa.staged_backup_path("ur0:tai/vwagent.skprx"), old.replace(":/", ":"))
+
+    def test_interrupted_commit_restores_staged_backup_via_vitashell(self):
+        self.c = mc.Console(ftp_stage=True)
+        self.c.install_legacy(*mc.fake_pair("0.4.0", "new", 7, 2))
+        self.c.boot()
+        original = self.c.get(mc.FIX_U)
+        self.c.fault("ftp", lambda ev, **kw: "drop_ctrl" if ev == "publish_mid" else None)
+        with self.assertRaisesRegex(ftplib.error_perm, "Recover existing backup"):
+            agent(self.c).upload(b"new", mc.FIX_U, attempts=1)
+        self.assertIsNone(self.c.get(mc.FIX_U))
+        self.assertEqual(self.c.get(vwa.staged_backup_path(mc.FIX_U)), original)
+        self.assertEqual(len(self.inst(None, port=self.c.vs_port).recover()), 1)
+        self.assertEqual(self.c.get(mc.FIX_U), original)
+        self.assertIsNone(self.c.get(vwa.staged_backup_path(mc.FIX_U)))
+
+    def test_ambiguous_backup_formats_stop_before_any_changes(self):
+        self.c = legacy_console()
+        self.c.put(mc.FIX_K + ".vwaold", b"first")
+        self.c.put(mc.FIX_U + ".vwaold", b"second")
+        self.c.put(vwa.staged_backup_path(mc.FIX_U), b"third")
+        before = {p: bytes(b) for p, b in self.c.fs.files.items()}
+        with self.assertRaisesRegex(install.InstallError, "both"):
+            self.inst(None, port=self.c.vs_port).recover()
+        self.assertEqual(self.c.fs.files, before)
 
 
 class Migrate(Base):

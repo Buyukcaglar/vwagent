@@ -278,10 +278,12 @@ or tells you to reboot (when nothing answers): the loader then rolls back by its
 tried once and never committed. **The new plugin never has to repair anything:** recovery is done by the
 loader, which is old code, and by the host.
 
-Every file is written as `<name>.part`, verified (SHA-256 computed on the console with `HASH`, or read
-back on servers without it), and then renamed over the target (`SITE PUBLISH`, or a rename of the old
-file to `<name>.vwaold` first on servers without it). The previous file stays valid until the new one is
-complete; `install.py recover` finishes or undoes a replacement that was cut between its two renames.
+The installer uploads to a sibling file. On servers advertising `SITE STAGE` and `SITE COMMIT`,
+the server reserves the target, checks the closed file against its expected SHA-256, and renames it
+into place. Earlier servers use `<name>.part` and `SITE PUBLISH` or two renames. The installer reads
+back data for verification on servers without HASH. If interrupted between renames, run
+`install.py recover` to check the installer's known destinations for rollback files. If both a legacy
+and a new rollback exist for one destination, recovery stops for manual inspection.
 Copies of everything replaced go to `host/backups/<UTC stamp>-<label>/` with a `backup.json` (sizes,
 SHA-256).
 
@@ -361,7 +363,7 @@ them gone. To switch the agent off without uninstalling it, send `disable` (or c
 | `migrate` | 0.3.0 fixed pair to A/B loader |
 | `update` | new build into the inactive slot, reboot, confirm, commit |
 | `commit` / `rollback` | finish or undo a pending slot by hand (`rollback` writes the record itself when no 0.4.0 agent answers) |
-| `recover` | finish or undo replacements interrupted between their renames (`*.vwaold` left) |
+| `recover` | finish or undo interrupted installer replacements with `*.vwaold` or `.vwa-<id>.old` left |
 | `restore-legacy BACKUP_DIR` | put a backed-up fixed pair back (no loader) |
 | `uninstall` | remove the config lines (default `--port 1337`) |
 
@@ -780,7 +782,7 @@ In Git Bash on Windows, also set `MSYS_NO_PATHCONV=1`, see [Notes and pitfalls](
 | `keepawake [1 \| 0 force]` | sets or prints the base power mode |
 | `screen on\|off` | wakes or blanks the display |
 | `screen-hold SECONDS` | takes or extends a screen-on lease; prints the seconds left |
-| `reboot [--no-wait]` | reboots; without `--no-wait` waits until the agent answers again and prints how long it took |
+| `reboot [--no-wait]` | reboots and checks the boot identity unless `--no-wait` is supplied |
 | `wait-up [seconds]` | waits until the agent answers `ping` (default 180 s) |
 | `disable` / `enable` | as the server commands |
 | `log-tail [n]` | prints the last `n` lines (default 30) of `ux0:data/vwagent/log.txt` |
@@ -830,7 +832,8 @@ print(a.get("/ux0:/data/bench_result.txt").decode())
 a.screenshot_png("after.png")
 ```
 
-The `Agent` keeps one command connection open and opens a new FTP connection for each file operation.
+The `Agent` keeps one command connection open. File transfers use independent FTP connections by default.
+For a series of small files, use [batched transfers](#batched-transfers).
 On connect it sends `hello`; an agent that does not know it is treated as 0.3.0 (protocol 1: no ids, no
 captures, no ownership, FTP without HASH), so the same client drives both.
 
@@ -846,7 +849,8 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 | `system_dialog()` / `dismiss_dialog()` | bool | SceShell's standard message box (a dark panel with OK), which `state` cannot see: detected from 10 sampled pixels; dismissed with a touch on OK after turning the screen on. `unlock()` warns when one is up. |
 | `capture(x, y, w, h, step=1, layer=None)` | `(header, bytes, end)` | Region capture, validated (header vs payload length, trailer). `CaptureError` otherwise. `layer`: `top` (the agent's default), `app`, `shell`, `auto`. |
 | `measure(on=None)` | | Measurement mode on/off/status. |
-| `upload(src, remote)` / `download(remote, local)` | stats dict | Streamed transfers: resume after a break (prefix checked with `SITE HASH`), SHA-256 verification (size on 0.3.0), publish by rename (the old file stays if anything fails). `StorageFull` on a full card. |
+| `upload(src, remote)` / `download(remote, local)` | stats dict | Streamed transfers: resume after a break (prefix checked with `SITE HASH`), SHA-256 verification (size on 0.3.0), publish by rename with rollback on replacement failure. `StorageFull` on a full card. |
+| `ftp_batch(max_files=64)` | context manager | Reuse one FTP connection per calling thread for up to `max_files` transfer attempts. |
 | `file_hash(remote)` | hex | SHA-256 computed on the console. |
 | `ping()` | str | `pong <version> kernel=<n>` |
 | `state()` | dict | The `state` JSON. |
@@ -867,12 +871,13 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 | `screen_on_lease(seconds=90, renew=30)` | context manager | Keeps the screen on while the block runs: takes a lease, and a background thread renews it every `renew` s on a short-lived connection of its own. The screen turns off again within `seconds` after the block ends or the process dies. Also renews across a `reboot()`. |
 | `log(text)` | str | `log`. |
 | `touchrec(action)` | int or list | `"start"` / `"stop"` return the entry count; `"get"` returns decoded entries (`now`, `n`, `injecting`, `ts`, `first`, `newest`, each sample with `ts`, `status`, `num`, `reports` and `raw` hex). |
-| `reboot(wait=True, timeout=180)` | seconds or None | Sends `reboot` (a lost reply is expected and not chased). With `wait`, sleeps 75 s (`BOOT_QUIET_S`) without contacting the console, then `wait_up(timeout)`, then checks that the agent answers from a new boot (`CompletionTimeout` otherwise). |
+| `reboot(wait=True, timeout=180)` | seconds or None | Sends `reboot` (a lost reply is expected and not chased). With `wait`, sleeps 75 s (`BOOT_QUIET_S`) without contacting the console, then `wait_up(timeout)`, then compares boot IDs or legacy uptimes. An unchanged boot raises `CompletionTimeout`. Missing or incomparable evidence raises `OutcomeUnknown`. Without an initial mark the client stops before sending. |
 | `wait_up(timeout=180)` | seconds | Polls `ping` every 3 s until it answers. Raises `CompletionTimeout` (a `TimeoutError`). |
 | `wait_foreground(titleid, timeout=30, present=True)` | seconds | Polls `state` every 0.5 s until `foreground` is (or with `present=False`, is not) `titleid`. |
-| `wait_app_exit(titleid, timeout=600, poll=1.0)` | seconds | Waits until `titleid` is no longer running. |
+| `app_status(titleid, st=None)` | str | Returns `running`, `foreground`, `suspended`, `crashed` or `exited`. An invalid app list cannot establish exit. |
+| `wait_app_exit(titleid, timeout=600, poll=1.0)` | seconds | Waits for confirmed exit. Suspended, foreground and crashed titles still count as present. |
 | `ftp(attempts=6)` | `ftplib.FTP` | Logged-in FTP session on port 1338, retried with growing delays. |
-| `get(remote, local=None)` | bytes | Downloads a file; with `local`, streams it to disk via `download()` first. |
+| `get(remote, local=None)` | bytes | Downloads a file; with `local`, saves to disk and reads the file back into memory. Use `download()` for large files. |
 | `put(local_or_bytes, remote)` | int | Uploads a file or a `bytes` object via `upload()`; returns the size. |
 | `exists(remote)` | bool | `SIZE` succeeds. |
 | `rm(remote)` | | Deletes a file. |
@@ -885,6 +890,37 @@ Module level: `AgentError`, `OutcomeUnknown`, `CompletionTimeout`, `StorageFull`
 (1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75). `Agent.io` counts the bytes moved on both ports
 (host-side record).
 
+### Batched transfers
+
+```python
+with a.ftp_batch(max_files=64):
+    for local, remote in files:
+        a.upload(local, remote)
+        a.download(remote, local + ".verified")
+```
+
+The context applies to `upload`, `put`, `download` and `get`. Each worker opens its own context.
+The client caches FEAT for that connection and drops the connection after an error, a change in
+connection settings or the configured limit. Raw `ftp()` calls remain independent. Keep at least
+one of the four FTP slots free if other clients share the console.
+
+For streaming calls, `bytes` is the final size and `moved` counts payload transferred across attempts.
+`repeated_bytes` counts overlapping payload ranges within this call. A prefix from a previous call
+does not count as repeated traffic. Progress callbacks receive the current logical offset and total
+size. Verification and commit get an extra second per MiB on top of the FTP timeout. After a lost
+publish reply the client checks the destination size and SHA-256 before deciding whether to resend.
+A successful confirmation sets `reconciled` to true.
+
+Each upload and download includes `timings_s` in seconds. The client accumulates `payload`,
+`verify`, `publish` and `confirm` across all attempts. The `other` field includes setup and retry
+delays. Their sum is `total` apart from rounding. Server work performed while the client waits
+for a reply also contributes to that client phase. Do not add server counters to this elapsed time.
+
+Downloads stage in a source-specific `.vwa-<id>.part` beside the local destination, then publish with
+`os.replace`. Local workers coordinate through a per-destination lock. For uploads to older servers,
+that lock only coordinates cooperating clients on the same host. Use the negotiated protocol for
+multiple machines. Existing legacy partials are left alone.
+
 ## FTP server (port 1338)
 
 A small FTP server for scripted transfers. Paths follow VitaShell's FTP server: `/` is a virtual root
@@ -894,7 +930,7 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 |---|---|
 | `USER`, `PASS` | Without access control any user name and password are accepted (`331`, `230`). Key login: `USER <id>` -> `331 vwa1 <nonce>`, `PASS vwa1:<cnonce>:<hmac>` (see [Access control](#access-control)). Every path is checked against the session's scopes (`530`, `550 Access denied`). |
 | `SYST` | `215 UNIX Type: L8` |
-| `FEAT` | Lists `SIZE`, `MDTM`, `REST STREAM`, `UTF8`, `HASH SHA-256*`, `SITE PUBLISH`, `SITE HASH`, `SITE OWN`. |
+| `FEAT` | Lists `SIZE`, `MDTM`, `REST STREAM`, `UTF8`, `HASH SHA-256*`, `SITE PUBLISH`, `SITE STAGE`, `SITE COMMIT`, `SITE UNSTAGE`, `SITE HASH`, `SITE OWN`. |
 | `OPTS`, `TYPE`, `MODE`, `STRU`, `NOOP`, `ALLO` | `200 OK`, ignored. Transfers are always binary. |
 | `PWD`, `XPWD` | Current directory. |
 | `CWD`, `XCWD`, `CDUP` | Changes directory if it can be opened. |
@@ -904,12 +940,15 @@ that lists the devices, and `/ux0:/data/x` means `ux0:/data/x` on the Vita.
 | `LIST [-options] [path]` | `perms 1 vita vita size Mon dd hh:mm name` lines (no year). Options starting with `-` are skipped. At `/`, lists the devices that can be opened (`ux0:`, `ur0:`, `uma0:`, `imc0:`, `xmc0:`, `grw0:`, `gro0:`, `os0:`, `pd0:`, `sa0:`, `tm0:`, `ud0:`, `vd0:`, `vs0:`, `uw0:`, `host0:`, `sd0:`). |
 | `NLST [path]` | Names only. |
 | `RETR` | Download. Honours `REST` (`554` if beyond the end). |
-| `STOR` | Upload; truncates, unless `REST` was given: then the offset must equal the current file size (verified resume, `554` otherwise) and writing continues there. `452` when the card is full (also on a short write), `451` on other write errors, `426` when the data connection breaks. |
+| `STOR` | Opens the data channel first. A direct replacement uses a sibling scratch file and rollback copy. A first upload or explicit resume may retain a partial file. With `REST`, the offset must match the file size (`554` otherwise). Short writes continue while making progress. Full media returns `452`, other local I/O failures `451`, and broken data connections `426`. |
 | `APPE` | Upload, appending. |
 | `REST n` | Offset for the next `RETR` or `STOR`; decimal only (`501` otherwise). |
 | `HASH path` | `213 SHA-256 0-<size> <hex> <path>`, computed on the console. |
 | `SITE HASH off len path` | SHA-256 of a range (`len` 0 = to the end), for resume checks. |
-| `SITE PUBLISH tmp dest [sha256]` | Replace `dest` by `tmp`: checks the hash first (if given), moves `dest` to `dest.vwaold`, renames `tmp` to `dest`, puts the old file back if that fails, deletes `.vwaold`. Paths without spaces. |
+| `SITE STAGE prefix dest` | Reserve the destination, partial and rollback names. The prefix is the first 24 hexadecimal characters of the payload SHA-256. Returns `250 <absolute partial path>` or `450` on contention. The remaining argument can contain spaces. |
+| `SITE COMMIT sha256` | Checks the full digest on the closed partial, publishes it, releases the reservation and returns `250 <sha256>`. A mismatch returns `554` and keeps the stage reserved. |
+| `SITE UNSTAGE` | Release a reservation without erasing the resumable partial. Disconnect also releases it. |
+| `SITE PUBLISH tmp dest [sha256]` | Legacy space-delimited replacement with optional digest check and `dest.vwaold` rollback. The host rejects spaces and commands over 575 encoded bytes before sending data. |
 | `SITE OWN token` | Present the ownership token for maintenance writes. |
 | `SIZE`, `MDTM` | File size; modification time as `YYYYMMDDhhmmss`. |
 | `DELE`, `MKD`/`XMKD`, `RMD`/`XRMD` | Delete file, create / remove directory. Errors include the Vita error code, for example `550 Cannot create directory (0x80010011)` if it exists. |
@@ -921,7 +960,7 @@ Quirks:
 
 - Passive mode only, and only one transfer at a time per session.
 - Commands are case-insensitive. Paths are resolved against the current directory with `.` and `..`
-  folded; a path longer than 511 characters is refused with `501 Path too long` (0.3.0 cut it, which could
+  folded. An absolute path over 511 UTF-8 bytes is refused with `501 Path too long` (0.3.0 cut it, which could
   turn a long path into a different, shorter one). An over-long command line is discarded through its
   delimiter (`500 Line too long`).
 - File permissions, owner (`vita`) and link count in `LIST` are fixed values.
@@ -931,6 +970,46 @@ Quirks:
   app starts); the server then retries for about 2 s, falls back to 16 KiB, and if that also fails answers
   `421 Out of memory, try again` and closes the connection. `Agent.ftp()` retries in that case.
 - Uploads fill the whole buffer before each write to the memory card, for fewer, larger writes.
+
+### Publication and recovery
+
+The negotiated staging name `.vwa-<id>.part` depends on the normalized destination and content
+prefix. The parent path including both slashes may use up to 477 UTF-8 bytes. Reconnect with the
+same destination and prefix to resume. Check the existing prefix with `SITE HASH` before `REST`.
+The server reserves overlapping paths across FTP workers until commit, release or disconnect.
+Direct commands reserve their paths for the duration of that command only.
+
+A direct replacement uses a separate `.raw` scratch file. Both replacement modes move the previous
+file to a stable `.vwa-<id>.old` sibling before the final rename. Allow enough free space for both
+versions. The two renames can briefly leave the final path absent. If rollback fails, keep the named
+backup and verify both versions before recovery. A surviving backup blocks another replacement.
+Plain FTP cannot distinguish intentional EOF from an early clean close. Use verified upload for
+files that require an exact byte count and digest.
+
+### Reading transfer counters
+
+Take two `stats()["ftp"]` snapshots and compare deltas over one workload. Wait for workers to close
+before sampling `cpu_us.ftp_sessions_done`. The aggregate `bytes_in` and `bytes_out` remain available.
+
+| Counter | What it measures |
+|---|---|
+| `control_in`, `control_out` | FTP control traffic |
+| `payload_in`, `payload_out` | File bytes accepted by storage or sent to the data socket, including partial attempts |
+| `listing_out` | Directory listing bytes sent |
+| `hashed_bytes` | Bytes read for console-side verification, including prefix checks |
+| `resumed_bytes` | Existing prefix lengths reused by successful resumed uploads |
+| `published_bytes`, `publishes` | Final file sizes and successful publication count for COMMIT and PUBLISH |
+| `stor_us` | Receive, write and close time after upload setup |
+| `hash_us` | Time spent hashing on the console |
+| `publish_us` | Time in publication renames and rollback, excluding hashing and later cleanup |
+
+The time counters are cumulative microseconds summed across workers. They can exceed elapsed wall
+time during parallel transfers. During a replacement, reads in the brief rename gap may receive
+a temporary 450 reply. Retry the read after publication completes.
+
+Normal successful publication no longer writes a log line per file. Record the measurement mode
+and dropped-log count alongside timing results. Use the host's `repeated_bytes` to distinguish
+application retries from first-time payload within a transfer.
 
 ## Files on the Vita
 

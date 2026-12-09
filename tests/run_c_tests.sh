@@ -11,6 +11,7 @@ CC=${CC:-gcc}
 CFLAGS="-std=gnu11 -DVWA_HOST -Wall -Wextra -Werror -Wno-unused-parameter -g -O1 -pthread"
 P=$SRC/plugin
 declare -A DEPS=(
+  [test_ftp]="-I$SRC/tests/c/ftp $P/proto.c $P/sha256.c $P/auth.c $P/owner.c"
   [test_proto]="$P/proto.c"
   [test_gesture]=""
   [test_lease]="$P/lease.c"
@@ -20,7 +21,7 @@ declare -A DEPS=(
   [test_ldrrec]=""
   [test_dispatch]="$P/dispatch.c $P/reqtab.c $P/owner.c $P/auth.c $P/sha256.c $P/proto.c"
 )
-TSAN="test_gesture test_lease test_owner test_auth"
+TSAN="test_ftp test_gesture test_lease test_owner test_auth"
 fail=0
 pass=0
 run() {   # name variant flags...

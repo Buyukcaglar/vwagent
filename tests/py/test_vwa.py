@@ -1,6 +1,9 @@
 """vwa.py against the mock console: outcomes of lost replies, ownership, captures, completion checks,
 streamed and resumable transfers, jobs. Run: python -m unittest discover -s tests/py -v"""
-import hashlib, json, os, sys, tempfile, threading, time, unittest
+import ftplib, hashlib, json, os, sys, tempfile, threading, time, unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -242,6 +245,115 @@ class Control(unittest.TestCase):
             a.reboot(timeout=5)
 
 
+    def test_lost_reboot_reply_still_requires_a_new_boot(self):
+        a = agent(self.c)
+        self.c.fault("drop_reply", {"reboot": 1})
+        a.reboot(timeout=10)
+        self.assertEqual(count(self.c, "reboot"), 1)
+        self.c.fault("reboot_noop")
+        self.c.fault("drop_reply", {"reboot": 1})
+        with self.assertRaises(vwa.CompletionTimeout):
+            a.reboot(timeout=5)
+        self.assertEqual(count(self.c, "reboot"), 2)
+
+
+class Observations(unittest.TestCase):
+    def setUp(self):
+        self.a = vwa.Agent("127.0.0.1", key=False)
+
+    def test_missing_initial_mark_does_not_dispatch(self):
+        a = self.a
+        a.proto = 2
+        with mock.patch.object(a, "probe"), mock.patch.object(a, "_mutate") as send:
+            for a.boot_id in (None, "", "  "):
+                with self.assertRaises(vwa.OutcomeUnknown) as cm:
+                    a.reboot()
+                self.assertEqual(cm.exception.state, "not-sent")
+            send.assert_not_called()
+        with mock.patch.object(a, "probe", side_effect=OSError("offline")), mock.patch.object(a, "_mutate") as send:
+            with self.assertRaises(vwa.OutcomeUnknown):
+                a.reboot()
+            send.assert_not_called()
+
+    def test_reachable_without_comparable_mark_is_unknown(self):
+        a = self.a
+        for after in (None, ("uptime", 500, 100.0)):
+            with mock.patch.object(a, "_boot_mark", side_effect=[("id", "old"), after]), \
+                    mock.patch.object(a, "_mutate", side_effect=vwa.OutcomeUnknown("lost")) as send, \
+                    mock.patch.object(a, "wait_up", return_value=0.1):
+                with self.assertRaises(vwa.OutcomeUnknown):
+                    a.reboot()
+                send.assert_called_once()
+
+    def test_no_reconnect_and_pre_dispatch_failure(self):
+        a = self.a
+        with mock.patch.object(a, "_boot_mark", return_value=("id", "old")), \
+                mock.patch.object(a, "_mutate", return_value=(True, "rebooting")), \
+                mock.patch.object(a, "wait_up", side_effect=vwa.CompletionTimeout("still down")):
+            with self.assertRaises(vwa.OutcomeUnknown):
+                a.reboot()
+        with mock.patch.object(a, "_boot_mark", return_value=("id", "old")), \
+                mock.patch.object(a, "_mutate", side_effect=ConnectionError("before send")), \
+                mock.patch.object(a, "wait_up") as ping:
+            with self.assertRaises(ConnectionError):
+                a.reboot()
+            ping.assert_not_called()
+
+    def test_wait_for_exit_distinguishes_suspended_crashed_and_slow_exit(self):
+        a, title = self.a, "VWCRASH01"
+        suspended = {"apps": [], "suspended": [{"titleid": title}]}
+        foreground = {"apps": [], "foreground": title}
+        crashed = dict(foreground, foreground_state="crashed")
+        with mock.patch.object(a, "state", return_value=suspended):
+            self.assertEqual(a.running(), [])
+            with self.assertRaisesRegex(vwa.CompletionTimeout, "suspended"):
+                a.wait_app_exit(title, timeout=0)
+        with mock.patch.object(a, "state", return_value=crashed):
+            with self.assertRaisesRegex(vwa.AgentError, "crashed"):
+                a.wait_app_exit(title, timeout=0)
+        with mock.patch.object(a, "state", side_effect=[suspended, foreground, {"apps": []}]) as read:
+            a.wait_app_exit(title, timeout=1, poll=0)
+            self.assertEqual(read.call_count, 3)
+        with mock.patch.object(a, "state", return_value={"apps": [], "apps_ret": -1}):
+            with self.assertRaisesRegex(vwa.AgentError, "AppMgr"):
+                a.wait_app_exit(title, timeout=0)
+
+    def test_close_does_not_ignore_a_retained_process(self):
+        a = self.a
+        with mock.patch.object(a, "state", return_value={"apps": [{"titleid": "VWCRASH01"}]}), \
+                mock.patch.object(a, "raw", return_value="closed (pid 1 still exiting)"):
+            with self.assertRaisesRegex(vwa.CompletionTimeout, "still exiting"):
+                a.close()
+
+    def test_dialog_needs_a_valid_negative_sample_and_only_one_touch(self):
+        a = self.a
+        with mock.patch.object(a, "raw"), mock.patch.object(a, "touch") as touch, \
+                mock.patch.object(vwa.time, "sleep"), \
+                mock.patch.object(a, "system_dialog", side_effect=[True, vwa.CaptureError("lost trailer"), True, False]):
+            self.assertTrue(a.dismiss_dialog())
+            touch.assert_called_once()
+        for observation, failure in ((vwa.CaptureError("lost trailer"), vwa.CaptureError),
+                                     (True, vwa.CompletionTimeout)):
+            with mock.patch.object(a, "raw"), mock.patch.object(a, "touch") as touch, \
+                    mock.patch.object(vwa.time, "sleep"), \
+                    mock.patch.object(a, "system_dialog", side_effect=[True, observation]):
+                with self.assertRaises(failure):
+                    a.dismiss_dialog(wait=0)
+                touch.assert_called_once()
+
+    def test_dialog_display_transition_is_unreadable(self):
+        a = self.a
+        samples = [({"pid": pid}, bytes([0, 0, 0, 255]), {"ok": True}) for pid in (1, 2)]
+        with mock.patch.object(a, "capture", side_effect=samples):
+            with self.assertRaises(vwa.CaptureError):
+                a.system_dialog()
+        with mock.patch.object(a, "capture", return_value=samples[0]):
+            self.assertFalse(a.system_dialog())
+        with mock.patch.object(a, "capture", return_value=({"pid": 1}, bytes(4), {})):
+            with self.assertRaises(vwa.CaptureError):
+                a.system_dialog()
+
+
 class Capture(unittest.TestCase):
     def tearDown(self):
         self.c.shutdown()
@@ -313,7 +425,11 @@ class Files(unittest.TestCase):
                 drops["n"] -= 1
                 return "drop_data"
         self.c.fault("ftp", f)
-        st = a.upload(self.blob(), "/ux0:/data/t/f.bin")
+        progress = []
+        st = a.upload(self.blob(), "/ux0:/data/t/f.bin", progress=lambda n, total: progress.append((n, total)))
+        self.assertTrue(all(0 <= n <= size for n, size in progress))
+        self.assertEqual(progress[-1], (len(self.blob()),) * 2)
+        self.assertEqual(st["moved"], a.io["ftp_out"])
         self.assertGreater(st["resumed_from"], 0)
         self.assertEqual(st["verified"], "sha256")
         self.assertEqual(self.c.get("/ux0:/data/t/f.bin"), self.blob())
@@ -365,9 +481,14 @@ class Files(unittest.TestCase):
                 return "drop_data"
         self.c.fault("ftp", f)
         out = os.path.join(self.tmp, "d.bin")
-        st = a.download("/ux0:/data/d.bin", out)
+        progress = []
+        st = a.download("/ux0:/data/d.bin", out, progress=lambda n, total: progress.append((n, total)))
+        self.assertTrue(all(0 <= n <= size for n, size in progress))
+        self.assertEqual(progress[-1], (len(self.blob()),) * 2)
+        self.assertEqual(st["moved"], a.io["ftp_in"])
+        self.assertEqual(st["repeated_bytes"], 0)
         self.assertEqual(st["attempts"], 2)
-        self.assertEqual(open(out, "rb").read(), self.blob())
+        self.assertEqual(Path(out).read_bytes(), self.blob())
         self.assertFalse(os.path.exists(out + ".part"))
 
     def test_legacy_ftp_put_get(self):
@@ -379,6 +500,380 @@ class Files(unittest.TestCase):
         self.assertEqual(a.get("/ux0:/data/t/f.bin"), self.blob(70000))
         self.assertTrue(a.exists("/ux0:/data/t/f.bin"))
         self.assertIsNone(self.c.get("/ux0:/data/t/f.bin.vwaold"))
+
+    def test_legacy_backup_is_never_silently_deleted(self):
+        self.c = console("0.3.0", 1, 6)
+        remote = "/ux0:/data/f"
+        self.c.put(remote, b"final")
+        self.c.put(remote + ".vwaold", b"previous")
+        with self.assertRaisesRegex(vwa.AgentError, "recover existing"):
+            agent(self.c).upload(b"new", remote)
+        self.assertEqual(self.c.get(remote), b"final")
+        self.assertEqual(self.c.get(remote + ".vwaold"), b"previous")
+        self.assertIsNone(self.c.get(remote + ".part"))
+
+    def test_legacy_rename_rejection_rolls_back_on_clean_connection(self):
+        self.c = console("0.3.0", 1, 6)
+        remote = "/ux0:/data/f"
+        self.c.put(remote, b"previous")
+        self.c.fault("ftp", lambda ev, **kw: "fail" if ev == "rename" and kw["src"] == remote + ".part" else None)
+        with self.assertRaisesRegex(ftplib.error_perm, "550"):
+            agent(self.c).upload(b"new", remote)
+        self.assertEqual(self.c.get(remote), b"previous")
+        self.assertIsNone(self.c.get(remote + ".vwaold"))
+        logins = [kw for t, ev, kw in self.c.events if t == "ftp" and ev == "cmd" and kw["cmd"] == "USER"]
+        self.assertEqual(len(logins), 2)
+
+    def test_legacy_lost_first_rename_preserves_recovery_files(self):
+        self.c = console("0.3.0", 1, 6)
+        remote = "/ux0:/data/f"
+        self.c.put(remote, b"previous")
+        self.c.fault("ftp", lambda ev, **kw: "drop_ctrl" if ev == "renamed" and kw["src"] == remote else None)
+        with self.assertRaisesRegex(vwa.AgentError, "recover .*vwaold"):
+            agent(self.c).upload(b"new", remote, attempts=1)
+        self.assertIsNone(self.c.get(remote))
+        self.assertEqual(self.c.get(remote + ".vwaold"), b"previous")
+        self.assertEqual(self.c.get(remote + ".part"), b"new")
+
+    def test_legacy_lost_second_rename_reconciles_without_replay(self):
+        self.c = console("0.3.0", 1, 6)
+        remote = "/ux0:/data/f"
+        self.c.put(remote, b"previous")
+        self.c.fault("ftp", lambda ev, **kw: "drop_ctrl" if ev == "renamed" and kw["dst"] == remote else None)
+        st = agent(self.c).upload(b"new", remote, attempts=1)
+        self.assertTrue(st["reconciled"])
+        self.assertEqual(st["moved"], 3)
+        self.assertEqual(self.c.get(remote), b"new")
+        self.assertEqual(self.c.get(remote + ".vwaold"), b"previous")
+        self.assertEqual(sum(e[:2] == ("ftp", "rename") for e in self.c.events), 2)
+
+
+class StagedFiles(unittest.TestCase):
+    dest = "/ux0:/data/file"
+
+    def setUp(self):
+        self.c = console(ftp_stage=True)
+        self.addCleanup(self.c.shutdown)
+        self.a = agent(self.c)
+        self.c.put(self.dest, b"old")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.out = Path(tmp.name) / "file"
+
+    def commands(self, verb):
+        return [e[2]["arg"] for e in self.c.events if e[:2] == ("ftp", "cmd") and e[2]["cmd"] == verb]
+
+    def check_timings(self, st):
+        timings = st["timings_s"]
+        phases = ["payload", "verify", "publish", "confirm", "other"]
+        self.assertEqual(set(timings), set(phases + ["total"]))
+        self.assertTrue(all(timings[name] >= 0 for name in phases))
+        self.assertAlmostEqual(sum(timings[name] for name in phases), timings["total"], places=8)
+        self.assertGreater(timings["total"], 0)
+
+    def test_timings_are_per_file_and_disjoint_across_retries(self):
+        # The fake clock advances only on selected FTP commands and the retry backoff.
+        ns = 0
+
+        def advance(seconds):
+            nonlocal ns
+            ns += seconds * 10**9
+
+        def clock_commands(ev, **kw):
+            if ev != "cmd":
+                return
+            cmd, arg = kw["cmd"], kw["arg"]
+            if cmd == "STOR":
+                advance(2)
+                if len(self.commands("STOR")) == 1:
+                    return "drop_ctrl"
+            elif cmd == "RETR":
+                advance(3)
+            elif cmd == "SITE" and arg.startswith("COMMIT "):
+                advance(5)
+            elif cmd == "SIZE":
+                advance(7 if arg == self.dest else 11)
+            elif cmd == "HASH":
+                advance(13)
+
+        self.c.fault("ftp", clock_commands)
+        with mock.patch.object(vwa, "time", wraps=time) as clock, self.a.ftp_batch():
+            clock.monotonic_ns.side_effect = lambda: ns
+            clock.sleep.side_effect = advance
+            up = self.a.upload(b"new", self.dest, attempts=2)
+            down = self.a.download(self.dest, self.out)
+        self.assertEqual(up["timings_s"], dict(payload=4, verify=33, publish=5, confirm=7, other=1, total=50))
+        self.assertEqual(down["timings_s"], dict(payload=3, verify=0, publish=0, confirm=13, other=7, total=23))
+        self.assertEqual(self.out.read_bytes(), b"new")
+
+    def test_metadata_retries_only_brief_rename_windows(self):
+        f = mock.MagicMock()
+        f.__enter__.return_value = f
+        busy = ftplib.error_temp("450 File busy")
+        with mock.patch.object(self.a, "ftp", return_value=f), mock.patch.object(vwa.time, "sleep") as sleep:
+            f.size.side_effect = [busy, 3, ftplib.error_perm("550 Missing")]
+            self.assertTrue(self.a.exists(self.dest))
+            self.assertFalse(self.a.exists(self.dest))
+            with mock.patch.object(self.a, "remote_hash", side_effect=[busy, busy, "digest"]):
+                self.assertEqual(self.a.file_hash(self.dest), "digest")
+            self.assertEqual(sleep.call_count, 3)
+            f.size.reset_mock()
+            f.size.side_effect = busy
+            with self.assertRaisesRegex(ftplib.error_temp, "450"):
+                self.a.exists(self.dest)
+            self.assertEqual(f.size.call_count, 3)
+            f.size.side_effect = ftplib.error_temp("451 I/O failure")
+            with self.assertRaisesRegex(ftplib.error_temp, "451"):
+                self.a.exists(self.dest)
+            self.assertEqual(f.size.call_count, 4)
+            f.size.side_effect = ftplib.error_perm("501 Malformed path")
+            with self.assertRaisesRegex(ftplib.error_perm, "501"):
+                self.a.exists(self.dest)
+
+    def test_list_preserves_spaced_names_and_fails_on_incomplete_rows(self):
+        valid = ["-rw-rw-rw- 1 vita vita 4294967297 May 01 12:34  a b", "drwxrwxrwx 1 vita vita 0 Jan 2  2025 dir"]
+
+        def listing(rows, status="226 Complete"):
+            f = mock.MagicMock()
+            f.__enter__.return_value = f
+            def send_rows(cmd, cb):
+                for row in rows:
+                    cb(row)
+                return status
+            f.retrlines.side_effect = send_rows
+            with mock.patch.object(self.a, "ftp", return_value=f):
+                return self.a.ls("/ux0:/data")
+
+        self.assertEqual(listing(valid), [dict(name=" a b", dir=False, size=4294967297),
+                                          dict(name="dir", dir=True, size=0)])
+        for line in ["truncated", valid[0], valid[0].replace("4294967297", "bad"), valid[0] + "/",
+                     valid[0].replace("4294967297", str(1 << 64)), valid[0].replace("12:34", "25:99"),
+                     valid[0].replace("rw-", "???")]:
+            with self.subTest(line=line), self.assertRaises(ftplib.error_proto):
+                listing(valid + [line] if line == valid[0] else [line])
+        with self.assertRaises(ftplib.error_reply):
+            listing(valid, "451 Incomplete")
+
+    def test_batch_reuses_one_login_and_feat_per_worker_until_limit(self):
+        with self.a.ftp_batch(max_files=2) as a:
+            a.put(b"", self.dest)
+            a.download(self.dest, self.out)
+            a.put(b"data", self.dest)
+            self.assertEqual(a.get(self.dest), b"data")
+        self.assertEqual(self.out.read_bytes(), b"")
+        self.assertEqual(len(self.commands("USER")), 2)
+        self.assertEqual(len(self.commands("FEAT")), 2)
+        self.a.get(self.dest)
+        self.assertEqual(len(self.commands("USER")), 3)
+
+    def test_batch_discards_session_after_failure_and_rechecks_features(self):
+        with self.a.ftp_batch() as a:
+            a.put(b"1", self.dest)
+            with self.assertRaises(ftplib.error_perm):
+                a.get(self.dest + ".missing")
+            a.put(b"2", self.dest)
+        self.assertEqual(len(self.commands("FEAT")), 2)
+        self.assertEqual(len(self.commands("USER")), 2)
+        self.assertEqual(self.c.get(self.dest), b"2")
+
+    def test_dropped_feat_never_downgrades_verification(self):
+        def drop(ev, **kw):
+            if ev == "cmd" and kw["cmd"] == "FEAT" and len(self.commands("FEAT")) == 1:
+                return "drop_ctrl"
+        self.c.fault("ftp", drop)
+        with self.a.ftp_batch():
+            st = self.a.upload(b"data", self.dest, attempts=2)
+        self.assertEqual(st["verified"], "sha256")
+        self.assertEqual(len(self.commands("FEAT")), 2)
+        self.assertEqual(len(self.commands("STOR")), 1)
+        self.assertTrue(self.commands("SITE")[-1].startswith("COMMIT "))
+
+    def test_staged_resume_after_multiple_drops(self):
+        data = bytes(range(256)) * 2048
+        positions, cuts = [], [65536, 131072]
+
+        def drop(ev, **kw):
+            if ev == "data_in" and cuts and kw["at"] >= cuts[0]:
+                cuts.pop(0)
+                return "drop_data"
+        self.c.fault("ftp", drop)
+        with self.a.ftp_batch():
+            st = self.a.upload(data, self.dest, attempts=3, progress=lambda pos, size: positions.append(pos))
+        self.assertEqual(st["attempts"], 3)
+        self.check_timings(st)
+        self.assertGreaterEqual(st["timings_s"]["other"], 2.9)
+        self.assertGreaterEqual(st["resumed_from"], 131072)
+        self.assertEqual(max(positions), len(data))
+        self.assertEqual(positions[-1], len(data))
+        self.assertEqual(len(set(self.commands("STOR"))), 1)
+        self.assertEqual(len(self.commands("FEAT")), 3)
+        self.assertEqual(self.c.get(self.dest), data)
+
+    def test_partial_block_retry_excludes_prefix_saved_before_this_call(self):
+        data = b"a" * 24576
+        digest = hashlib.sha256(data).hexdigest()
+        with self.a.ftp() as f:
+            part = f.sendcmd(f"SITE STAGE {digest[:24]} {self.dest}")[4:]
+            self.c.put(part, data[:8192])
+            f.sendcmd("SITE UNSTAGE")
+
+        def drop(ev, **kw):
+            if ev == "data_in" and kw["at"] >= 16384 and len(self.commands("STOR")) == 1:
+                return "drop_data"
+        self.c.fault("ftp", drop)
+        st = self.a.upload(data, self.dest, attempts=2)
+        self.assertEqual(self.commands("REST"), ["8192", "16384"])
+        self.assertEqual(st["moved"], 16384 + 8192)
+        self.assertEqual(st["repeated_bytes"], 8192)
+        self.assertEqual(self.c.get(self.dest), data)
+
+    def test_staged_names_and_single_verified_publish(self):
+        prefix = "/ux0:/data/"
+        for dest in [prefix + "é two words", prefix + "x" * (246 - len(prefix))]:
+            self.c.put(dest + ".part", b"unrelated")
+            self.c.put(dest + ".vwaold", b"unrelated")
+            st = self.a.upload(b"new", dest)
+            self.assertEqual(st["verified"], "sha256")
+            self.assertEqual(self.c.get(dest), b"new")
+            self.assertEqual(self.c.get(dest + ".part"), b"unrelated")
+            self.assertEqual(self.c.get(dest + ".vwaold"), b"unrelated")
+        self.assertEqual(self.commands("HASH"), [])
+        self.assertEqual(sum(cmd.startswith("COMMIT ") for cmd in self.commands("SITE")), 2)
+        self.assertFalse(any("/.vwa-" in name for name in self.c.fs.files))
+
+    def test_legacy_publish_preflights_encoded_line_before_stor(self):
+        self.c.ftp_stage = False
+        prefix = "/ux0:/data/é"
+        good = prefix + "x" * (245 - len(prefix.encode()))
+        self.a.put(b"good", good)
+        self.assertEqual(self.c.get(good), b"good")
+        for dest in (good + "x", prefix + " a"):
+            with self.assertRaisesRegex(vwa.AgentError, "SITE PUBLISH"):
+                self.a.put(b"bad", dest)
+            self.assertIsNone(self.c.get(dest + ".part"))
+        self.assertEqual(len(self.commands("STOR")), 1)
+
+    def test_overlong_names_fail_before_transfer(self):
+        for dest in ("/ux0:/" + "é" * 253, "/ux0:/" + "d" * 471 + "/x"):
+            with self.assertRaises(vwa.AgentError):
+                self.a.put(b"bad", dest)
+        self.assertEqual(self.commands("STOR"), [])
+
+    def test_corrupt_stage_keeps_previous_copy(self):
+        def corrupt(ev, **kw):
+            if ev == "cmd" and kw["arg"].startswith("COMMIT "):
+                self.c.put(self.commands("STOR")[-1], b"bad")
+        self.c.fault("ftp", corrupt)
+        with self.assertRaisesRegex(vwa.AgentError, "SHA-256 differs"):
+            self.a.upload(b"new", self.dest, attempts=1)
+        self.assertEqual(self.c.get(self.dest), b"old")
+        self.assertIsNone(self.c.get(self.commands("STOR")[-1]))
+
+    def test_lost_publish_reply_is_reconciled_even_on_last_attempt(self):
+        self.c.fault("ftp", lambda ev, **kw: "drop_ctrl" if ev == "published" else None)
+        for staged in (True, False):
+            self.c.ftp_stage = staged
+            self.c.events.clear()
+            st = self.a.upload(b"payload", self.dest, attempts=1)
+            self.assertTrue(st["reconciled"])
+            self.check_timings(st)
+            self.assertGreater(st["timings_s"]["publish"], 0)
+            self.assertGreater(st["timings_s"]["confirm"], 0)
+            self.assertEqual(st["repeated_bytes"], 0)
+            self.assertEqual(st["moved"], len(b"payload"))
+            self.assertEqual(len(self.commands("STOR")), 1)
+            self.assertEqual(self.commands("HASH")[-1], self.dest)
+            self.assertEqual(self.c.get(self.dest), b"payload")
+
+    def test_reconcile_checks_digest_before_retrying_equal_size_data(self):
+        def drop(ev, **kw):
+            if ev == "published" and len(self.commands("STOR")) == 1:
+                self.c.put(self.dest, b"bad")
+                return "drop_ctrl"
+        self.c.fault("ftp", drop)
+        st = self.a.upload(b"new", self.dest, attempts=2)
+        self.assertEqual(st["moved"], 6)
+        self.assertEqual(self.c.get(self.dest), b"new")
+
+    def test_simultaneous_writers_and_independent_destinations(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def block(ev, **kw):
+            if ev == "data_in" and not entered.is_set():
+                entered.set()
+                release.wait(5)
+        self.c.fault("ftp", block)
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.a.upload, b"new", self.dest)
+            try:
+                self.assertTrue(entered.wait(3))
+                with self.assertRaisesRegex(vwa.AgentError, "already active"):
+                    self.a.clone().put(b"other", "/ux0:/data/./FILE")
+                self.assertEqual(self.a.clone().get(self.dest), b"old")
+                self.a.clone().put(b"independent", self.dest + "2")
+            finally:
+                release.set()
+            first.result()
+        self.assertEqual(self.c.get(self.dest), b"new")
+        self.assertEqual(self.c.get(self.dest + "2"), b"independent")
+
+    def test_busy_remote_reservation_stops_before_stor(self):
+        with self.a.ftp() as f:
+            f.sendcmd(f"SITE STAGE {'a' * 24} {self.dest}")
+            with self.assertRaisesRegex(vwa.AgentError, "450"):
+                self.a.clone().upload(b"new", self.dest, attempts=1)
+            self.assertEqual(self.commands("STOR"), [])
+            f.sendcmd("SITE UNSTAGE")
+        self.a.put(b"new", self.dest)
+        self.assertEqual(self.c.get(self.dest), b"new")
+
+    def test_simultaneous_downloads_cannot_share_a_destination(self):
+        other = self.dest + "2"
+        self.c.put(other, b"other")
+        self.out.write_bytes(b"original")
+        self.out.with_suffix(".part").write_bytes(b"unrelated")
+
+        def progress(pos, size):
+            with self.assertRaisesRegex(vwa.AgentError, "already active"):
+                self.a.clone().download(other, self.out)
+            self.assertEqual(self.out.read_bytes(), b"original")
+        self.a.download(self.dest, self.out, progress=progress)
+        self.assertEqual(self.out.read_bytes(), b"old")
+        self.assertEqual(self.out.with_suffix(".part").read_bytes(), b"unrelated")
+        self.assertFalse(list(self.out.parent.glob(".vwa-*.part")))
+
+    def test_verification_timeout_scales_and_is_restored_on_error(self):
+        with self.a.ftp() as f:
+            original = f.sock.gettimeout()
+
+            def check(cmd):
+                self.assertGreater(f.sock.gettimeout(), original + 100)
+                raise TimeoutError("test timeout")
+            with mock.patch.object(f, "sendcmd", side_effect=check), self.assertRaises(TimeoutError):
+                self.a.remote_hash(f, self.dest, size=1 << 30)
+            self.assertEqual(f.sock.gettimeout(), original)
+
+    def test_hash_requires_requested_range_including_zero_byte_file(self):
+        with self.a.ftp() as f:
+            self.assertEqual(self.a.remote_hash(f, self.dest, 1, 2), hashlib.sha256(b"ld").hexdigest())
+            bad = "213 SHA-256 0-1 " + hashlib.sha256(b"").hexdigest()
+            with mock.patch.object(f, "sendcmd", return_value=bad):
+                with self.assertRaisesRegex(vwa.AgentError, "HASH range"):
+                    self.a.remote_hash(f, self.dest, size=0)
+                with self.assertRaisesRegex(vwa.AgentError, "HASH range"):
+                    self.a.remote_hash(f, self.dest, 1, 1)
+
+    def test_cancelled_transfer_discards_session_and_keeps_final_copy(self):
+        def cancel(pos, size):
+            raise RuntimeError("cancel")
+        with self.a.ftp_batch():
+            with self.assertRaisesRegex(RuntimeError, "cancel"):
+                self.a.upload(b"new data", self.dest, progress=cancel)
+            self.assertEqual(self.c.get(self.dest), b"old")
+            self.assertFalse(any(s.startswith("COMMIT ") for s in self.commands("SITE")))
+            self.a.put(b"new data", self.dest)
+        self.assertEqual(self.c.get(self.dest), b"new data")
+        self.assertGreaterEqual(len(self.commands("FEAT")), 2)
 
 
 class Jobs(unittest.TestCase):

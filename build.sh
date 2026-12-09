@@ -4,7 +4,14 @@
 set -e
 export VITASDK=${VITASDK:-$HOME/vitasdk}; export PATH=$VITASDK/bin:$PATH
 SRC=$(cd "$(dirname "$0")" && pwd)
-B=${BUILD_DIR:-$HOME/vw/build/vwagent}
+# BUILD_DIR is a shared parent. Only a fresh child belongs to this invocation.
+parent=${BUILD_DIR:-$HOME/vw/build/vwagent}
+OUT=${OUTPUT_DIR:-$SRC/out}
+mkdir -p -- "$parent" "$OUT"
+parent=$(cd -- "$parent" && pwd -P)
+OUT=$(cd -- "$OUT" && pwd -P)
+B=$(mktemp -d -- "$parent/.vwagent.XXXXXXXX")
+printf 'work directory: %s\n' "$B" >&2
 COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo none)
 DIRTY=0
 # dirty = tracked content differs from the commit (line-ending-only differences of a Windows checkout do not count)
@@ -12,27 +19,25 @@ git -C "$SRC" diff HEAD --ignore-cr-at-eol --quiet 2>/dev/null || DIRTY=1
 SUFFIX=""; if [ $DIRTY = 1 ]; then SUFFIX=-dirty; fi
 BUILD_ID=${VWA_BUILD_ID:-$COMMIT$SUFFIX}
 BUILD_ID=${BUILD_ID:0:31}
-rm -rf "$B"; mkdir -p "$B/kernel" "$B/loader" "$B/plugin" "$SRC/out"
-build() {   # dir, extra cmake args...   (BDIR overrides the build directory under $B)
-  local d=$1; shift
-  local bd=$B/${BDIR:-$d}
-  mkdir -p "$bd"
+build() {   # source component, work subdirectory, extra cmake args...
+  local d=$1 bd="$B/$2"; shift 2
+  mkdir "$bd"
   (cd "$bd" && cmake "$SRC/$d" -DVWA_BUILD_ID="$BUILD_ID" "$@" > cmake.log && make > make.log 2>&1) || {
     grep -E "error|warning|undefined" "$bd/make.log" || tail -30 "$bd/make.log"; exit 1; }
 }
-build kernel
-build loader
-BDIR=loader-dryrun build loader -DVWA_LDR_DRYRUN=ON   # log-only loader for the hardware pre-test (loader/main.c)
+build kernel kernel
+build loader loader
+build loader loader-dryrun -DVWA_LDR_DRYRUN=ON   # log-only loader for the hardware pre-test (loader/main.c)
 KSTUB=$(dirname "$(find "$B/kernel" -name 'libvwagent_stub_weak.a' | head -1)")
 LSTUB=$(dirname "$(find "$B/loader" -name 'libvwagent_ldr_stub_weak.a' | head -1)")
-build plugin -DKERNEL_STUBS="$KSTUB" -DLOADER_STUBS="$LSTUB"
-cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$SRC/out/"
-cp "$B/loader-dryrun/vwagent_ldr.skprx" "$SRC/out/vwagent_ldr_dryrun.skprx"
+build plugin plugin -DKERNEL_STUBS="$KSTUB" -DLOADER_STUBS="$LSTUB"
+cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$OUT/"
+cp "$B/loader-dryrun/vwagent_ldr.skprx" "$OUT/vwagent_ldr_dryrun.skprx"
 GCC=$(arm-vita-eabi-gcc --version | head -1)
-python3 - "$SRC/out" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" <<'PY'
+python3 - "$OUT" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" "$SRC" <<'PY'
 import hashlib, json, os, sys, time, zlib, re
-out, commit, dirty, bid, gcc, sdk = sys.argv[1:]
-hdr = open(os.path.join(out, '..', 'common', 'vwagent.h')).read()
+out, commit, dirty, bid, gcc, sdk, src = sys.argv[1:]
+hdr = open(os.path.join(src, 'common', 'vwagent.h')).read()
 ver = re.search(r'#define VWA_VERSION_STR\s+"([^"]+)"', hdr).group(1)
 api = int(re.search(r'#define VWA_KERNEL_API\s+(\d+)', hdr).group(1))
 files = {}

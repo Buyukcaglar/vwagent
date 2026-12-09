@@ -29,6 +29,9 @@ typedef struct {
 typedef struct {
   vwa_mutex_t m;                  /* guards the 64-bit fields */
   uint64_t cmd_bytes_in, cmd_bytes_out, ftp_bytes_in, ftp_bytes_out;
+  uint64_t ftp_control_in, ftp_control_out, ftp_payload_in, ftp_payload_out, ftp_listing_out;
+  uint64_t ftp_hashed_bytes, ftp_published_bytes, ftp_resumed_bytes, ftp_publishes;
+  uint64_t ftp_stor_us, ftp_hash_us, ftp_publish_us;  /* elapsed time summed over all workers and attempts */
   uint64_t clocks_cmd_sessions, clocks_ftp_sessions;   /* CPU time of finished session threads (us) */
   uint32_t cmd_sessions_total, cmd_lines, cmd_refused_sessions;
   uint32_t ftp_sessions_total, ftp_cmds, ftp_refused_sessions;

@@ -69,6 +69,9 @@ void ftp_login_reset(AuthStore *a, uint32_t *scopes, int *authed);
 int ftp_login(AuthStore *a, const char *user, const char *snonce, const char *pass, uint32_t *scopes, int *authed,
               char *proof_hex);
 
+/* Canonical key for policy and writer reservations. Caller supplies at least strlen(in)+1 bytes. */
+void ftp_normalize(const char *in, char *out, int cap);
+
 /* FTP path policy: the scope a session needs for a read (write = 0), a write (write = 1) or a rename/removal
  * (write = 2: source and destination of RNFR/RNTO, DELE, RMD, SITE PUBLISH) of a Vita path ("ux0:data/x" or
  * "ux0:/data/x"), or SC_DENY. For write = 2 the path also needs the scope of every protected path below it,

@@ -1,6 +1,6 @@
 """vwa.py against the mock console: outcomes of lost replies, ownership, captures, completion checks,
 streamed and resumable transfers, jobs. Run: python -m unittest discover -s tests/py -v"""
-import ftplib, hashlib, json, os, sys, tempfile, threading, time, unittest
+import contextlib, ftplib, hashlib, io, json, os, sys, tempfile, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -12,6 +12,7 @@ import mock_console as mc  # noqa: E402
 import vwa  # noqa: E402
 
 vwa.BOOT_QUIET_S = 0
+vwa.BOOT_SETTLE_S = 0   # tests: no post-boot settle wait
 
 
 def console(version="0.4.0", proto=2, api=7, **kw):
@@ -930,6 +931,54 @@ class Misc(unittest.TestCase):
         sec = bytes(range(32))
         self.assertEqual(vwa.mac(sec, "vwa1", "cmd", "s", "c", "k"),
                          hmac.new(sec, b"vwa1|cmd|s|c|k", hashlib.sha256).hexdigest())
+
+
+class BootSettle(unittest.TestCase):
+    """Post-boot settle (2026-12-11: unlocks at ~75 s uptime hung the console) and the message box the
+    agent's own reboot leaves behind the lock screen."""
+
+    def agent(self, uptime_ms, boot="b" * 16):
+        a = vwa.Agent(host="127.0.0.1", key=False)
+        a.state = mock.Mock(return_value={"uptime_ms": uptime_ms, "boot_id": boot})
+        a.close_conn = mock.Mock()
+        return a
+
+    def test_settle_sleeps_until_the_settle_uptime(self):
+        a = self.agent(70_000)
+        with mock.patch.object(vwa, "BOOT_SETTLE_S", 150), mock.patch.object(vwa.time, "sleep") as sleep:
+            self.assertEqual(a.settle(), "b" * 16)
+        sleep.assert_called_once_with(80.0)
+
+    def test_settle_does_not_wait_once_settled(self):
+        a = self.agent(200_000)
+        with mock.patch.object(vwa, "BOOT_SETTLE_S", 150), mock.patch.object(vwa.time, "sleep") as sleep:
+            a.settle()
+        sleep.assert_not_called()
+
+    def unlock(self, rebooted_boot):
+        a = self.agent(500_000)
+        a.rebooted_boot = rebooted_boot
+        a.raw = mock.Mock(return_value="OK")
+        a.lock_screen_showing = mock.Mock(side_effect=[True, False])
+        a.swipe = mock.Mock()
+        a.probe = mock.Mock(return_value=2)
+        a.system_dialog = mock.Mock(return_value=True)
+        a.screenshot_png = mock.Mock()
+        a.dismiss_dialog = mock.Mock(return_value=True)
+        with mock.patch.object(vwa.time, "sleep"), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertTrue(a.unlock())
+        return a, err.getvalue()
+
+    def test_own_reboot_message_box_is_recorded_and_dismissed(self):
+        a, err = self.unlock("b" * 16)
+        a.screenshot_png.assert_called_once()
+        a.dismiss_dialog.assert_called_once()
+        self.assertIn("left by this client's reboot", err)
+
+    def test_other_message_boxes_are_only_reported(self):
+        a, err = self.unlock(None)
+        a.dismiss_dialog.assert_not_called()
+        self.assertIn("message box is showing", err)
 
 
 if __name__ == "__main__":

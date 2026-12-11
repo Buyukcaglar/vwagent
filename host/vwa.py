@@ -60,6 +60,8 @@ def load_key(spec=None):
 DEFAULT_HOST = _default_host()
 CMD_PORT, FTP_PORT = 1339, 1338
 BOOT_QUIET_S = 75   # seconds to leave the console alone after a reboot
+BOOT_SETTLE_S = 150  # uptime before unlock or app work: unlocks at ~75 s hung the console about 1 in 4 times,
+                     # at 150 s 0 of 8 (2026-12-11)
 IDLE_RECONNECT_S = 600   # the agent drops idle command sessions after 900 s: reconnect before a mutation
 
 
@@ -265,6 +267,7 @@ class Agent:
         self.proto = None           # 2 = 0.4.0 protocol, 1 = 0.3.0, None = not probed yet
         self.boot_id = None
         self.boot_changes = 0
+        self.rebooted_boot = None   # boot ID this client rebooted into (its reboot leaves an expected message box)
         self.nonce = secrets.token_hex(6)
         self.seq = 0
         self.own_token = None
@@ -981,6 +984,7 @@ class Agent:
         open an app). Returns True if it unlocked, False if it was not locked.
         The display is woken first: the lock screen turns it off within seconds, the framebuffer then
         keeps its last picture (so the check below still sees the lock screen) and touches only wake it."""
+        boot = self.settle()
         self.raw("screen on")
         time.sleep(1.5)
         if not self.lock_screen_showing():
@@ -991,8 +995,18 @@ class Agent:
             if not self.lock_screen_showing():
                 # twice, a second apart: the peel animation can pass through dark frames
                 if self.probe() >= 2 and self.system_dialog() and (time.sleep(1.0) or self.system_dialog()):
-                    print("vwa: note: a SceShell message box is showing (vwa.py dialog / Agent.dismiss_dialog())",
-                          file=sys.stderr)
+                    if boot and boot == self.rebooted_boot:
+                        # The agent's reboot (scePowerRequestColdReset in SceShell) always leaves "did not power
+                        # off correctly" behind the lock screen; a power-menu power-off does not. Keep a picture.
+                        shot = os.path.join(tempfile.gettempdir(), f"vwa-postreboot-dialog-{boot[:8]}.png")
+                        with contextlib.suppress(Exception):
+                            self.screenshot_png(shot)
+                        self.dismiss_dialog()
+                        print(f"vwa: note: dismissed the message box left by this client's reboot ({shot})",
+                              file=sys.stderr)
+                    else:
+                        print("vwa: note: a SceShell message box is showing (vwa.py dialog / Agent.dismiss_dialog())",
+                              file=sys.stderr)
                 return True
         raise AgentError("lock screen still showing after the swipe")
 
@@ -1048,7 +1062,17 @@ class Agent:
                 raise OutcomeUnknown(f"reboot: post-boot observation unavailable: {exc}", line="reboot") from exc
             if not self._rebooted_since(mark):
                 raise CompletionTimeout("the agent answers but from the same boot: the reboot did not happen")
+            self.rebooted_boot = self.settle()
             return t
+
+    def settle(self):
+        """Wait, without further commands, until the console has been up BOOT_SETTLE_S. Returns the boot ID."""
+        st = self.state()
+        up = st.get("uptime_ms")
+        if isinstance(up, int) and 0 <= up < BOOT_SETTLE_S * 1000:
+            self.close_conn()
+            time.sleep(BOOT_SETTLE_S - up / 1000)
+        return st.get("boot_id")
 
     def wait_up(self, timeout=180):
         """Wait until the agent answers ping; returns seconds waited."""

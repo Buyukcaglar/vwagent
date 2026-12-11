@@ -865,7 +865,8 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 | `screenshot()` | `(info dict, bytes)` | Raw screenshot: header JSON and `w*h*4` pixel bytes. |
 | `screenshot_png(path)` | info dict | Saves a PNG (alpha forced to 255). Warns if the pixel format is not 0. |
 | `lock_screen_showing(stats=None)` | bool | True if the framebuffer owner is `main`, the screen is 960 wide, and the pixels listed in `host/lockscreen_sig.json` (the lock screen's peel corner, independent of the wallpaper) match within an average difference of 20. On 0.4.0 only the signature's bounding box is captured (`capture` of 36x85 pixels: 12 KB instead of 2 MB); 0.3.0 needs a full screenshot. `stats` receives the method and the bytes moved. |
-| `unlock()` | bool | Sends `screen on`, waits 1.5 s; if the lock screen is showing, swipes from (915,130) to (700,475) over 300 ms (the path of a recorded real peel) and polls for up to 5 s. True if unlocked, False if it was not locked; raises `AgentError` if it is still locked. |
+| `unlock()` | bool | First calls `settle()`. Sends `screen on`, waits 1.5 s; if the lock screen is showing, swipes from (915,130) to (700,475) over 300 ms (the path of a recorded real peel) and polls for up to 5 s. True if unlocked, False if it was not locked; raises `AgentError` if it is still locked. When this client's own `reboot()` led to the current boot, the "did not power off correctly" box that reboot always leaves is saved as a screenshot in the temp folder and dismissed; any other box is only reported. |
+| `settle()` | boot ID | Waits, without commands, until the console has been up `BOOT_SETTLE_S` (150 s). `reboot(wait=True)` and `unlock()` call it. |
 | `keepawake(mode=None)` | int | Reads or sets the base power mode (`1`, or `"0 force"`). Do not save and restore it around a test. |
 | `screen_hold(seconds)` | int | `screen hold`: turns the screen on and keeps it on for at least `seconds`. Returns the seconds left. |
 | `screen_on_lease(seconds=90, renew=30)` | context manager | Keeps the screen on while the block runs: takes a lease, and a background thread renews it every `renew` s on a short-lived connection of its own. The screen turns off again within `seconds` after the block ends or the process dies. Also renews across a `reboot()`. |
@@ -887,7 +888,7 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 
 Module level: `AgentError`, `OutcomeUnknown`, `CompletionTimeout`, `StorageFull`, `CaptureError`,
 `JobError`, `Job`, `is_read_only(line)`, `write_png(path, w, h, rgba)`, `DEFAULT_HOST`, `CMD_PORT`
-(1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75). `Agent.io` counts the bytes moved on both ports
+(1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75), `BOOT_SETTLE_S` (150). `Agent.io` counts the bytes moved on both ports
 (host-side record).
 
 ### Batched transfers
@@ -1071,7 +1072,15 @@ These were learned the hard way while building and using vwagent.
 - **Leave the console alone right after boot.** An early build (0.2.1) that woke the display and sent a
   power tick on every client command crashed the console twice when commands arrived 20 to 30 s after
   boot, while SceShell was still starting. `Agent.reboot()` therefore waits 75 s before polling, and
-  waking the display is now only done by the explicit `screen on` command.
+  waking the display is now only done by the explicit `screen on` command. On 11 December 2026,
+  unlocking and starting work at about 75 s uptime still hung the console about 1 time in 4 (agent
+  0.4.x); at 150 s it survived 8 of 8 reboots. `reboot()` and `unlock()` now wait for 150 s of
+  uptime (`BOOT_SETTLE_S`).
+- **The agent's reboot looks like a crash to the shell.** `reboot` calls `scePowerRequestColdReset()`
+  from inside SceShell. Every boot that follows shows "A problem occurred the last time this system
+  was used, and it did not power off correctly." behind the lock screen (8 of 8 on 11 December 2026);
+  a power-off from the power menu does not. Press OK, never "Report This Problem". `unlock()`
+  dismisses it after a reboot made by the same client.
 - **Poll in short steps.** Commands like `launch` and `close` reply when the request was made, not when
   the app is up or gone. Poll `state` in short intervals (the helpers use 0.3 to 3 s) with an overall
   timeout instead of sleeping for a long fixed time, and keep each command's own timeout short.

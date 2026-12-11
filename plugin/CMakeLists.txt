@@ -16,6 +16,6 @@ add_executable(vwagent_shell main.c util.c ftp.c cmd.c proto.c lease.c reqtab.c 
 # Both kernel libraries are imported weakly: without the kernel module (or the A/B loader) the plugin still
 # loads and its servers start; the calls then return an error and the features are reported as off.
 target_link_libraries(vwagent_shell vwagent_stub_weak vwagent_ldr_stub_weak SceLibKernel_stub
-  SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak
+  SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak SceNetCtl_stub
   SceSysmodule_stub SceAppMgr_stub ScePower_stub SceCtrl_stub gcc)
 vita_create_self(vwagent.suprx vwagent_shell CONFIG exports.yml UNSAFE)

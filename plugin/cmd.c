@@ -327,6 +327,8 @@ static void h_stats(Sess *s, char *arg) {
          thread_clocks(g_stats.thid_awake), thread_clocks(g_stats.thid_ftp), thread_clocks(g_stats.thid_cmd),
          thread_clocks(g_stats.thid_main), ccs, cfs, thread_clocks(sceKernelGetThreadId()));
   jb_add(&j, "\"awake_ticks\":%u,\"touch_sweeps\":%u,", g_stats.awake_ticks, g_stats.touch_sweeps);
+  jb_add(&j, "\"net_state\":%d,\"net_drops\":%u,\"net_wakes\":%u,\"tick_gaps\":%u,",
+         (int)g_stats.net_state, g_stats.net_drops, g_stats.net_wakes, g_stats.tick_gaps);
   jb_add(&j, "\"log\":{\"written\":%u,\"deferred\":%u,\"dropped\":%u,\"file_writes\":%u,\"buffered\":%u},",
          ls.lines_written, ls.lines_deferred, ls.lines_dropped, ls.file_writes, ls.buffered_bytes);
   jb_add(&j, "\"ids\":{\"executed\":%u,\"replayed\":%u,\"in_progress\":%u,\"reuse\":%u,\"evicted\":%u,\"unknown_client\":%u,"

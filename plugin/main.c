@@ -30,6 +30,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/rng.h>
 #include <psp2/power.h>
+#include <psp2/net/netctl.h>
 
 Lease g_lease;
 Keepawake g_keep = {1};
@@ -136,9 +137,46 @@ static void auth_reset(const char *why) {
 }
 
 /* ---- keep-awake and housekeeping ---- */
+/* Wi-Fi watch (2026-12-12). After a reboot left alone, the console goes dark a few seconds into boot, before
+ * this thread exists: screen off and Wi-Fi down, unreachable until someone presses PS. Its threads and clock
+ * keep running (awake_ticks matched uptime over a 13-minute "sleep"), so it is not a system suspend. When
+ * Wi-Fi has been down for NET_WAKE_AFTER_US, ask for the display (what the PS press does), at most every
+ * NET_WAKE_EVERY_US, and log it. A tick that comes TICK_GAP_US late is logged too: that would mean a real
+ * suspend, which this cannot undo. */
+#define NET_WAKE_AFTER_US (4ull * 1000 * 1000)
+#define NET_WAKE_EVERY_US (30ull * 1000 * 1000)
+#define TICK_GAP_US (10ull * 1000 * 1000)
+static void net_watch(uint64_t now) {
+  static uint64_t down_since, last_wake;
+  static int last = -1000;
+  int st = 0, r = sceNetCtlInetGetState(&st);
+  if (r < 0) st = r;
+  g_stats.net_state = st;
+  if (st != last) {
+    alog("net: state %d -> %d", last, st);
+    if (last == SCE_NETCTL_STATE_CONNECTED) __atomic_add_fetch(&g_stats.net_drops, 1, __ATOMIC_RELAXED);
+    last = st;
+    down_since = now;
+  }
+  if (st == SCE_NETCTL_STATE_CONNECTED || __atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED) < 1) return;
+  if (now - down_since < NET_WAKE_AFTER_US || (last_wake && now - last_wake < NET_WAKE_EVERY_US)) return;
+  last_wake = now;
+  sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
+  int w = scePowerRequestDisplayOn();
+  __atomic_add_fetch(&g_stats.net_wakes, 1, __ATOMIC_RELAXED);
+  alog("net: down %llu s (state %d): display on -> 0x%08x", (now - down_since) / 1000000, st, w);
+}
+
 static int keepawake_thread(SceSize args, void *argp) {
+  uint64_t prev = 0;
   for (;;) {
     uint64_t now = now_us();
+    if (prev && now - prev > TICK_GAP_US) {
+      __atomic_add_fetch(&g_stats.tick_gaps, 1, __ATOMIC_RELAXED);
+      alog("awake: tick %llu ms late (suspended?)", (now - prev) / 1000 - 2000);
+    }
+    prev = now;
+    net_watch(now);
     int held = lease_active(&g_lease, now);
     if (__atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED) >= 1 || held) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
     if (held) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);

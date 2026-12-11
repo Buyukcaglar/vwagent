@@ -36,6 +36,8 @@ typedef struct {
   uint32_t cmd_sessions_total, cmd_lines, cmd_refused_sessions;
   uint32_t ftp_sessions_total, ftp_cmds, ftp_refused_sessions;
   uint32_t awake_ticks, touch_sweeps;
+  int32_t net_state;                       /* last sceNetCtlInetGetState (3 = connected), or the error */
+  uint32_t net_drops, net_wakes, tick_gaps; /* Wi-Fi losses, display-on wakes for them, late keep-awake ticks */
   SceUID thid_awake, thid_ftp, thid_cmd, thid_main;
 } Stats;
 

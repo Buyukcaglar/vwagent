@@ -12,6 +12,7 @@ It models what the host code depends on, not the console itself:
 """
 import contextlib, hashlib, hmac, io, json, os, secrets, socket, sys, threading, time, zlib
 
+os.environ["VWA_CMDLOG_DIR"] = "off"   # tests never write the real command log
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "host"))
 import vwaldr  # noqa: E402
 

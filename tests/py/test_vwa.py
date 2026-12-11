@@ -13,6 +13,8 @@ import vwa  # noqa: E402
 
 vwa.BOOT_QUIET_S = 0
 vwa.BOOT_SETTLE_S = 0   # tests: no post-boot settle wait
+vwa.CMDLOG_DIR = None    # tests: no command log
+os.environ["VWA_CMDLOG_DIR"] = "off"   # nor in child processes
 
 
 def console(version="0.4.0", proto=2, api=7, **kw):
@@ -979,6 +981,24 @@ class BootSettle(unittest.TestCase):
         a, err = self.unlock(None)
         a.dismiss_dialog.assert_not_called()
         self.assertIn("message box is showing", err)
+
+
+class CommandLog(unittest.TestCase):
+    def test_lines_are_appended_and_credentials_redacted(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vwa, "CMDLOG_DIR", d):
+            vwa.cmdlog("h", ">", "state")
+            vwa.cmdlog("h", ">", "auth k1 deadbeef")
+            vwa.cmdlog("h", "ftp>", "PASS vwa1:secret")
+            text = "".join(open(os.path.join(d, n), encoding="utf-8").read() for n in os.listdir(d))
+        self.assertIn(" h > state", text)
+        self.assertNotIn("deadbeef", text)
+        self.assertNotIn("secret", text)
+        self.assertEqual(text.count("<redacted>"), 2)
+
+    def test_loopback_test_servers_are_not_logged(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vwa, "CMDLOG_DIR", d):
+            vwa.cmdlog("127.0.0.1", ">", "state")
+            self.assertEqual(os.listdir(d), [])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,39 @@ BOOT_SETTLE_S = 150  # uptime before unlock or app work: unlocks at ~75 s hung t
 IDLE_RECONNECT_S = 600   # the agent drops idle command sessions after 900 s: reconnect before a mutation
 
 
+def _cmdlog_dir():
+    """Where every client appends its command traffic: VWA_CMDLOG_DIR, else <VitaWorks>/out/vwa-cmdlog beside
+    this checkout, else the temp folder. VWA_CMDLOG_DIR=off disables it."""
+    d = os.environ.get("VWA_CMDLOG_DIR")
+    if d:
+        return None if d.lower() == "off" else d
+    ws = os.path.normpath(os.path.join(HERE, "..", "..", "out"))
+    return os.path.join(ws if os.path.isdir(ws) else tempfile.gettempdir(), "vwa-cmdlog")
+
+
+CMDLOG_DIR = _cmdlog_dir()
+_CMDLOG_LOCK = threading.Lock()
+_SECRET = re.compile(r"^(auth|own|pair|keys|revoke|pass)\b", re.I)
+
+
+def cmdlog(host, kind, text=""):
+    """Append one line per command, reply and connection (UTC ms, pid, host). After a console crash the last
+    lines across all client processes show what reached it last. Credentials are not written."""
+    if not CMDLOG_DIR or host in ("127.0.0.1", "localhost", "::1"):   # test servers, never a console
+        return
+    if _SECRET.match(text):
+        text = text.split(" ", 1)[0] + " <redacted>"
+    t = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
+    try:
+        os.makedirs(CMDLOG_DIR, exist_ok=True)
+        with _CMDLOG_LOCK, open(os.path.join(CMDLOG_DIR, time.strftime("%Y%m%d", time.gmtime(t)) + ".log"), "a",
+                  encoding="utf-8") as f:
+            f.write(f"{stamp} {os.getpid()} {host} {kind} {text[:200]}\n")
+    except OSError:
+        pass
+
+
 class AgentError(Exception):
     """The agent answered ERR (the message is the reply line), or something it sent was invalid."""
 
@@ -282,6 +315,7 @@ class Agent:
     def connect(self):
         with self._lock:
             self.close_conn()
+            cmdlog(self.host, "connect", str(self.cmd_port))
             self.sock = socket.create_connection((self.host, self.cmd_port), timeout=self.timeout)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.rfile = self.sock.makefile("rb")
@@ -291,12 +325,18 @@ class Agent:
     def _send_line(self, line, timeout=None):
         self.sock.settimeout(timeout or self.timeout)
         b = line.encode() + b"\n"
+        cmdlog(self.host, ">", line)
         self.sock.sendall(b)
         self.io["cmd_out"] += len(b)
         self._last_io = time.monotonic()
 
     def _read_line(self):
-        r = self.rfile.readline(65536)
+        try:
+            r = self.rfile.readline(65536)
+        except OSError as exc:
+            cmdlog(self.host, "<!", repr(exc))
+            raise
+        cmdlog(self.host, "<", r[:120].decode(errors="replace").rstrip("\r\n") if r else "(closed)")
         if not r:
             raise ConnectionError("connection closed by the agent")
         if not r.endswith(b"\n"):
@@ -1094,7 +1134,10 @@ class Agent:
         for i in range(attempts):
             f = ftplib.FTP()
             f.encoding = "utf-8"    # also on Python 3.8
+            put = f.putcmd
+            f.putcmd = lambda line, _put=put, _h=self.host: (cmdlog(_h, "ftp>", line), _put(line))[1]
             try:
+                cmdlog(self.host, "ftp-connect", str(self.ftp_port))
                 f.connect(self.host, self.ftp_port, timeout=self.ftp_timeout)
                 if self.key:
                     kid, sec = self.key

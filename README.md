@@ -888,7 +888,9 @@ captures, no ownership, FTP without HASH), so the same client drives both.
 
 Module level: `AgentError`, `OutcomeUnknown`, `CompletionTimeout`, `StorageFull`, `CaptureError`,
 `JobError`, `Job`, `is_read_only(line)`, `write_png(path, w, h, rgba)`, `DEFAULT_HOST`, `CMD_PORT`
-(1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75), `BOOT_SETTLE_S` (150). `Agent.io` counts the bytes moved on both ports
+(1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75), `BOOT_SETTLE_S` (150).
+
+**Command log.** Every client appends each command, reply, connection and FTP command to `out/vwa-cmdlog/<UTC date>.log` in the VitaWorks checkout (or `vwa-cmdlog` in the temp folder), one line with UTC time in ms, process ID and host. After a console crash, the last lines across all client processes show what reached it last. Credentials are written as `<redacted>`, loopback hosts are skipped, and `VWA_CMDLOG_DIR` picks another folder or `off` disables the log. `Agent.io` counts the bytes moved on both ports
 (host-side record).
 
 ### Batched transfers

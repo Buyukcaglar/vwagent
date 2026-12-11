@@ -62,6 +62,9 @@ CMD_PORT, FTP_PORT = 1339, 1338
 BOOT_QUIET_S = 75   # seconds to leave the console alone after a reboot
 BOOT_SETTLE_S = 150  # uptime before unlock or app work: unlocks at ~75 s hung the console about 1 in 4 times,
                      # at 150 s 0 of 8 (2026-12-11)
+POST_PEEL_QUIET_S = 20  # after a peel SceShell builds the home screen with its 50 MiB pool nearly full; a SceShell
+                        # crash dump (2026-12-11) showed it dying of no memory 3 s after a peel while FTP
+                        # sessions (64 KiB buffer + stack each) were being opened. Send nothing until then.
 IDLE_RECONNECT_S = 600   # the agent drops idle command sessions after 900 s: reconnect before a mutation
 
 
@@ -1047,6 +1050,8 @@ class Agent:
                     else:
                         print("vwa: note: a SceShell message box is showing (vwa.py dialog / Agent.dismiss_dialog())",
                               file=sys.stderr)
+                self.close_conn()
+                time.sleep(POST_PEEL_QUIET_S)
                 return True
         raise AgentError("lock screen still showing after the swipe")
 

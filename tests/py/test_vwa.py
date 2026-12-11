@@ -13,6 +13,7 @@ import vwa  # noqa: E402
 
 vwa.BOOT_QUIET_S = 0
 vwa.BOOT_SETTLE_S = 0   # tests: no post-boot settle wait
+vwa.POST_PEEL_QUIET_S = 0
 vwa.CMDLOG_DIR = None    # tests: no command log
 os.environ["VWA_CMDLOG_DIR"] = "off"   # nor in child processes
 
@@ -976,6 +977,19 @@ class BootSettle(unittest.TestCase):
         a.screenshot_png.assert_called_once()
         a.dismiss_dialog.assert_called_once()
         self.assertIn("left by this client's reboot", err)
+
+    def test_a_peel_is_followed_by_a_quiet_period(self):
+        a = self.agent(500_000)
+        a.rebooted_boot = None
+        a.raw = mock.Mock(return_value="OK")
+        a.lock_screen_showing = mock.Mock(side_effect=[True, False])
+        a.swipe = mock.Mock()
+        a.probe = mock.Mock(return_value=2)
+        a.system_dialog = mock.Mock(return_value=False)
+        with mock.patch.object(vwa, "POST_PEEL_QUIET_S", 20), mock.patch.object(vwa.time, "sleep") as sleep:
+            self.assertTrue(a.unlock())
+        self.assertEqual(sleep.call_args_list[-1], mock.call(20))
+        a.close_conn.assert_called()
 
     def test_other_message_boxes_are_only_reported(self):
         a, err = self.unlock(None)

@@ -1078,6 +1078,11 @@ These were learned the hard way while building and using vwagent.
   unlocking and starting work at about 75 s uptime still hung the console about 1 time in 4 (agent
   0.4.x); at 150 s it survived 8 of 8 reboots. `reboot()` and `unlock()` now wait for 150 s of
   uptime (`BOOT_SETTLE_S`).
+- **SceShell's memory runs out right after the first peel.** A plaintext SceShell crash dump
+  (11 December 2026, captured by VitaWorks' vwcoredump) shows ScePhyMemPartShell (50 MiB) with 4 KiB free
+  and SceShellMain failing a memory block allocation (0x80024302) 3 s after the first lock-screen peel of a
+  boot, while the home screen was being built and the client was opening FTP sessions (64 KiB buffer and a
+  16 KiB stack each). `unlock()` therefore sends nothing for `POST_PEEL_QUIET_S` (20 s) after a peel.
 - **The agent's reboot looks like a crash to the shell.** `reboot` calls `scePowerRequestColdReset()`
   from inside SceShell. Every boot that follows shows "A problem occurred the last time this system
   was used, and it did not power off correctly." behind the lock screen (8 of 8 on 11 December 2026);

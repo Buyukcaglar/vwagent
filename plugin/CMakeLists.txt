@@ -16,6 +16,12 @@ add_executable(vwagent_shell main.c util.c ftp.c cmd.c proto.c lease.c reqtab.c 
 # Both kernel libraries are imported weakly: without the kernel module (or the A/B loader) the plugin still
 # loads and its servers start; the calls then return an error and the features are reported as off.
 target_link_libraries(vwagent_shell vwagent_stub_weak vwagent_ldr_stub_weak SceLibKernel_stub
-  SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak SceNetCtl_stub
+  SceKernelThreadMgr_stub SceKernelModulemgr_stub SceProcessmgr_stub SceSysmem_stub SceIofilemgr_stub SceNet_stub_weak taihen_stub
   SceSysmodule_stub SceAppMgr_stub ScePower_stub SceCtrl_stub gcc)
+# vita-elf-create appends ~1.9 KB of SCE module data after the code segment, in the space left before the
+# data segment's next 4 KiB page. When the code ends within that distance of a page boundary it fails with
+# "Cannot allocate N bytes for SCE data at end of segment 0; segment 1 overlaps" (hit 2026-12-12 at
+# text end 0x8100F8DC). cmd.c (command parsing, not a hot path) is built for size to keep room; if it hits
+# again, check the gap with readelf -l before anything else.
+set_source_files_properties(cmd.c PROPERTIES COMPILE_OPTIONS "-Os")
 vita_create_self(vwagent.suprx vwagent_shell CONFIG exports.yml UNSAFE)

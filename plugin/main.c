@@ -31,6 +31,7 @@
 #include <psp2/kernel/rng.h>
 #include <psp2/power.h>
 #include <psp2/net/netctl.h>
+#include <taihen.h>
 
 Lease g_lease;
 Keepawake g_keep = {1};
@@ -146,10 +147,32 @@ static void auth_reset(const char *why) {
 #define NET_WAKE_AFTER_US (4ull * 1000 * 1000)
 #define NET_WAKE_EVERY_US (30ull * 1000 * 1000)
 #define TICK_GAP_US (10ull * 1000 * 1000)
+/* For the first BOOT_HOLD_US of uptime the screen is held on too, so the shell does not start that
+ * standby while nobody has touched the console yet. */
+#define BOOT_HOLD_US (300ull * 1000 * 1000)
+
+/* SceNetCtl is not imported: SceShell need not have it loaded when taiHEN loads this plugin (a hard
+ * import kept the 787972f build from loading at all, and a weak stub does not fit the module layout).
+ * sceNetCtlInetGetState is looked up at run time through taiHEN instead (SceLibNetCtl, library
+ * SceNetCtl 0xC6083AE1, NID 0x6D26AC68 in vita-headers db/360). */
+static int (*p_inet_get_state)(int *state);
+static int netctl_resolved(void) {
+  if (!p_inet_get_state) {
+    uintptr_t f = 0;
+    if (taiGetModuleExportFunc("SceLibNetCtl", 0xC6083AE1, 0x6D26AC68, &f) >= 0 && f) p_inet_get_state = (int (*)(int *))f;
+  }
+  return p_inet_get_state != NULL;
+}
+
 static void net_watch(uint64_t now) {
   static uint64_t down_since, last_wake;
-  static int last = -1000;
-  int st = 0, r = sceNetCtlInetGetState(&st);
+  static int last = -1000, unresolved_logged;
+  if (!netctl_resolved()) {
+    if (!unresolved_logged) { unresolved_logged = 1; alog("net: SceNetCtl not found yet, Wi-Fi watch waits"); }
+    g_stats.net_state = -1;
+    return;
+  }
+  int st = 0, r = p_inet_get_state(&st);
   if (r < 0) st = r;
   g_stats.net_state = st;
   if (st != last) {
@@ -169,8 +192,13 @@ static void net_watch(uint64_t now) {
 
 static int keepawake_thread(SceSize args, void *argp) {
   uint64_t prev = 0;
+  int boot_hold = 1;
+  alog("awake: boot hold %llu s, display on -> 0x%08x", BOOT_HOLD_US / 1000000,
+       (sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF), scePowerRequestDisplayOn()));
   for (;;) {
     uint64_t now = now_us();
+    if (boot_hold && now >= BOOT_HOLD_US) { boot_hold = 0; alog("awake: boot hold over"); }
+    if (boot_hold) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
     if (prev && now - prev > TICK_GAP_US) {
       __atomic_add_fetch(&g_stats.tick_gaps, 1, __ATOMIC_RELAXED);
       alog("awake: tick %llu ms late (suspended?)", (now - prev) / 1000 - 2000);

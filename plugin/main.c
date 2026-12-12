@@ -148,8 +148,18 @@ static void auth_reset(const char *why) {
 #define NET_WAKE_EVERY_US (30ull * 1000 * 1000)
 #define TICK_GAP_US (10ull * 1000 * 1000)
 /* For the first BOOT_HOLD_US of uptime the screen is held on too, so the shell does not start that
- * standby while nobody has touched the console yet. */
-#define BOOT_HOLD_US (300ull * 1000 * 1000)
+ * standby while nobody has touched the console yet. The urge comes only in the first moments after boot:
+ * with a 300 s hold, Wi-Fi stayed up for good afterwards. When the hold ends, or SCREEN_OFF_AFTER_US after
+ * a wake has brought Wi-Fi back, the agent turns the display off itself (as "screen off" does, which keeps
+ * the network): a screen left on through long tests burns in. Not while a client holds the screen. */
+#define BOOT_HOLD_US (90ull * 1000 * 1000)
+#define SCREEN_OFF_AFTER_US (30ull * 1000 * 1000)
+static uint64_t woke_at;   /* when net_watch last turned the display on; 0 = not pending */
+
+static void display_off(const char *why, uint64_t now) {
+  if (lease_active(&g_lease, now)) { alog("awake: %s, screen held by a client: display stays on", why); return; }
+  alog("awake: %s: display off -> 0x%08x", why, scePowerRequestDisplayOff());
+}
 
 /* SceNetCtl is not imported: SceShell need not have it loaded when taiHEN loads this plugin (a hard
  * import kept the 787972f build from loading at all, and a weak stub does not fit the module layout).
@@ -175,6 +185,10 @@ static void net_watch(uint64_t now) {
   int st = 0, r = p_inet_get_state(&st);
   if (r < 0) st = r;
   g_stats.net_state = st;
+  if (st == SCE_NETCTL_STATE_CONNECTED && woke_at && now - down_since >= SCREEN_OFF_AFTER_US) {
+    woke_at = 0;
+    display_off("Wi-Fi back after a wake", now);
+  }
   if (st != last) {
     alog("net: state %d -> %d", last, st);
     if (last == SCE_NETCTL_STATE_CONNECTED) __atomic_add_fetch(&g_stats.net_drops, 1, __ATOMIC_RELAXED);
@@ -183,7 +197,7 @@ static void net_watch(uint64_t now) {
   }
   if (st == SCE_NETCTL_STATE_CONNECTED || __atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED) < 1) return;
   if (now - down_since < NET_WAKE_AFTER_US || (last_wake && now - last_wake < NET_WAKE_EVERY_US)) return;
-  last_wake = now;
+  last_wake = woke_at = now;
   sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
   int w = scePowerRequestDisplayOn();
   __atomic_add_fetch(&g_stats.net_wakes, 1, __ATOMIC_RELAXED);
@@ -197,7 +211,7 @@ static int keepawake_thread(SceSize args, void *argp) {
        (sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF), scePowerRequestDisplayOn()));
   for (;;) {
     uint64_t now = now_us();
-    if (boot_hold && now >= BOOT_HOLD_US) { boot_hold = 0; alog("awake: boot hold over"); }
+    if (boot_hold && now >= BOOT_HOLD_US) { boot_hold = 0; display_off("boot hold over", now); }
     if (boot_hold) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
     if (prev && now - prev > TICK_GAP_US) {
       __atomic_add_fetch(&g_stats.tick_gaps, 1, __ATOMIC_RELAXED);

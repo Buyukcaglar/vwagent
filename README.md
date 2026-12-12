@@ -1037,6 +1037,15 @@ The console is shared by several clients at once, so the agent has no global "sc
 
 - **Base mode 1** (every boot): the agent cancels the auto-suspend timer every 2 s. The screen dims and
   turns off as usual, but the console stays awake and on the network.
+- **Boot hold** (since de40c5e): for the first 90 s of uptime the agent also keeps the screen on, then
+  turns it off itself (unless a lease runs). Without this, a console rebooted and left alone went dark a few
+  seconds into boot with Wi-Fi off: SceShell began its standby, the auto-suspend tick kept the system
+  running, and nothing answered until someone pressed PS. After that early window the console stays on
+  the network with the screen off.
+- **Wi-Fi watch**: every 2 s the agent reads the Wi-Fi state (`net:` lines in the log; `net_state`,
+  `net_drops`, `net_wakes` in `stats`). If Wi-Fi stays down for 4 s it turns the screen on (at most every
+  30 s), which brings Wi-Fi back, and turns the screen off again 30 s after Wi-Fi returns. A keep-awake
+  tick more than 10 s late is logged as a possible suspend (`tick_gaps`).
 - **Screen-on leases** (`screen hold SECONDS`, `Agent.screen_on_lease()`): the screen stays on while any
   lease runs. Use one around anything that launches apps or takes screenshots, because SceShell does not
   launch apps and the framebuffer does not update while the screen is off.
@@ -1054,6 +1063,12 @@ These were learned the hard way while building and using vwagent.
   plugin loads the network module itself (`sceSysmoduleLoadModule(SCE_SYSMODULE_NET)`) and calls
   `sceNetInit` if SceShell has not initialised networking in its process yet (`plugin/util.c`,
   `net_start`).
+- **Do not import SceNetCtl either.** Build 787972f linked `SceNetCtl_stub`; taiHEN then did not load the
+  plugin at all (no start line in the log, ports refused, the loader rolled back). The weak stub did not
+  fit the module layout. `sceNetCtlInetGetState` is looked up at run time with `taiGetModuleExportFunc`.
+- **"Cannot allocate N bytes for SCE data at end of segment 0; segment 1 overlaps"** from vita-elf-create:
+  the code ends too close to the data segment's page (see `plugin/CMakeLists.txt`); check with
+  `readelf -l`.
 - **Start keep-awake first.** The Vita goes to sleep quickly while it sits on the lock screen after boot.
   The keep-awake thread is started before anything else that can wait (networking, servers), and the
   default mode is 1 (no auto-suspend). If the console sleeps, Wi-Fi goes down and the agent is unreachable

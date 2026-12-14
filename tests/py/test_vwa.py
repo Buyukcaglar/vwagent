@@ -615,9 +615,14 @@ class StagedFiles(unittest.TestCase):
         f.__enter__.return_value = f
         busy = ftplib.error_temp("450 File busy")
         with mock.patch.object(self.a, "ftp", return_value=f), mock.patch.object(vwa.time, "sleep") as sleep:
-            f.size.side_effect = [busy, 3, ftplib.error_perm("550 Missing")]
+            # A3: only a reply that says the file does not exist is absence (agent and VitaShell wording)
+            f.size.side_effect = [busy, 3, ftplib.error_perm("550 No such file"),
+                                  ftplib.error_perm("550 File does not exist."), ftplib.error_perm("550 Access denied")]
             self.assertTrue(self.a.exists(self.dest))
             self.assertFalse(self.a.exists(self.dest))
+            self.assertFalse(self.a.exists(self.dest))
+            with self.assertRaisesRegex(ftplib.error_perm, "Access denied"):
+                self.a.exists(self.dest)
             with mock.patch.object(self.a, "remote_hash", side_effect=[busy, busy, "digest"]):
                 self.assertEqual(self.a.file_hash(self.dest), "digest")
             self.assertEqual(sleep.call_count, 3)
@@ -960,6 +965,7 @@ class BootSettle(unittest.TestCase):
 
     def unlock(self, rebooted_boot):
         a = self.agent(500_000)
+        a.state.return_value = dict(a.state.return_value, apps=[], apps_ret=0)   # A6: home screen positively
         a.rebooted_boot = rebooted_boot
         a.raw = mock.Mock(return_value="OK")
         a.lock_screen_showing = mock.Mock(side_effect=[True, False])
@@ -996,23 +1002,279 @@ class BootSettle(unittest.TestCase):
         a.dismiss_dialog.assert_not_called()
         self.assertIn("message box is showing", err)
 
+    # A6 (audit 2026-12-14): never dismiss an unidentified box. The reboot box is identified by this client's
+    # own reboot, only once per reboot, and only with no app running, suspended or crashed behind it.
+    def test_reboot_permission_is_used_once(self):
+        a, _ = self.unlock("b" * 16)
+        self.assertIsNone(a.rebooted_boot)
+        a.lock_screen_showing = mock.Mock(side_effect=[True, False])
+        a.dismiss_dialog.reset_mock()
+        with mock.patch.object(vwa.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            a.unlock()
+        a.dismiss_dialog.assert_not_called()
+
+    def test_box_over_an_app_is_not_dismissed_even_after_own_reboot(self):
+        for extra in ({"apps": [{"titleid": "VITASHELL"}]}, {"foreground_state": "crashed", "foreground": "X"},
+                      {"foreground_state": "suspended", "foreground": "X"}, {"apps_ret": -1}):
+            with self.subTest(extra=extra):
+                a = self.agent(500_000)
+                a.state = mock.Mock(return_value=dict({"uptime_ms": 500_000, "boot_id": "b" * 16, "apps": []}, **extra))
+                a.rebooted_boot = "b" * 16
+                a.raw = mock.Mock(return_value="OK")
+                a.lock_screen_showing = mock.Mock(side_effect=[True, False])
+                a.swipe = mock.Mock(); a.probe = mock.Mock(return_value=2)
+                a.system_dialog = mock.Mock(return_value=True)
+                a.screenshot_png = mock.Mock(); a.dismiss_dialog = mock.Mock(return_value=True)
+                with mock.patch.object(vwa.time, "sleep"), contextlib.redirect_stderr(io.StringIO()) as err:
+                    a.unlock()
+                a.dismiss_dialog.assert_not_called()
+                self.assertIn("message box is showing", err.getvalue())
+
 
 class CommandLog(unittest.TestCase):
-    def test_lines_are_appended_and_credentials_redacted(self):
+    def test_lines_are_appended_as_metadata_only(self):
+        # Replaces test_lines_are_appended_and_credentials_redacted, which required the raw command text
+        # (" h > state") and first-token redaction; A4 (audit 2026-12-14) removes raw text from the log entirely.
         with tempfile.TemporaryDirectory() as d, mock.patch.object(vwa, "CMDLOG_DIR", d):
             vwa.cmdlog("h", ">", "state")
             vwa.cmdlog("h", ">", "auth k1 deadbeef")
             vwa.cmdlog("h", "ftp>", "PASS vwa1:secret")
+            vwa.cmdlog("h", ">", "@0a1b.3 pair k2 all deadbeef")
+            vwa.cmdlog("h", "<", op="pair", result="OK {\"secret\": \"deadbeef\"}", bytes=90)
             text = "".join(open(os.path.join(d, n), encoding="utf-8").read() for n in os.listdir(d))
-        self.assertIn(" h > state", text)
-        self.assertNotIn("deadbeef", text)
-        self.assertNotIn("secret", text)
-        self.assertEqual(text.count("<redacted>"), 2)
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[0].endswith(" h > op=state"), lines[0])
+        self.assertTrue(lines[1].endswith(" h > op=auth"), lines[1])
+        self.assertTrue(lines[2].endswith(" h ftp> op=PASS"), lines[2])
+        self.assertTrue(lines[3].endswith(" h > op=pair rid=0a1b.3"), lines[3])
+        self.assertTrue(lines[4].endswith(" h < op=pair result=other bytes=90"), lines[4])
+        for secret in ("deadbeef", "secret", "k1", "k2", "vwa1"):
+            self.assertNotIn(secret, text)
 
     def test_loopback_test_servers_are_not_logged(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(vwa, "CMDLOG_DIR", d):
             vwa.cmdlog("127.0.0.1", ">", "state")
             self.assertEqual(os.listdir(d), [])
+
+
+
+# ---------- audit 2026-12-14 W2 regressions (A3, A4, A5) ----------
+def once(pred, action):
+    left = [1]
+
+    def f(ev, **kw):
+        if left[0] and pred(ev, kw):
+            left[0] = 0
+            return action
+    return f
+
+
+def ftp_cmds(c, name):
+    return [e[2]["arg"] for e in c.events if e[:2] == ("ftp", "cmd") and e[2]["cmd"] == name]
+
+
+class ReplyPolicy(unittest.TestCase):
+    """A3: one FTP reply policy for every client; lost replies are reconciled, never re-sent blindly."""
+
+    def setUp(self):
+        self.c = console()
+        self.addCleanup(self.c.shutdown)
+
+    def test_vitashell_226_delete_is_success(self):
+        a = agent(self.c)
+        a.ftp_port, a.proto = self.c.vs_port, 1
+        self.c.put("/ux0:/data/x.bin", b"1")
+        a.rm("/ux0:/data/x.bin")
+        self.assertIsNone(self.c.get("/ux0:/data/x.bin"))
+
+    def test_lost_delete_reply_is_reconciled_not_resent(self):
+        a = agent(self.c)
+        self.c.put("/ux0:/data/x.bin", b"1")
+        self.c.fault("ftp", once(lambda ev, kw: ev == "deleted", "drop_ctrl"))
+        a.rm("/ux0:/data/x.bin")
+        self.assertIsNone(self.c.get("/ux0:/data/x.bin"))
+        self.assertEqual(len(ftp_cmds(self.c, "DELE")), 1)
+
+    def test_denied_delete_is_neither_success_nor_missing(self):
+        a = agent(self.c)
+        self.c.put("/ux0:/data/x.bin", b"1")
+        self.c.fault("ftp", lambda ev, **kw: "deny" if ev == "dele" else None)
+        with self.assertRaises(ftplib.error_perm):
+            a.rm("/ux0:/data/x.bin")
+        self.assertEqual(self.c.get("/ux0:/data/x.bin"), b"1")
+
+
+class LegacyVerification(unittest.TestCase):
+    """A3: servers without HASH are verified by streamed readback before the rollback copy goes."""
+    remote = "/ux0:/data/f.bin"
+    new = b"new content of the same size!!"
+
+    def setUp(self):
+        self.c = console("0.3.0", 1, 6)
+        self.addCleanup(self.c.shutdown)
+        self.c.put(self.remote, b"previous")
+
+    def flip(self, path):
+        buf = self.c.fs.files[path]
+        buf[3] ^= 1
+
+    def test_equal_size_final_corruption_keeps_the_rollback(self):
+        def f(ev, **kw):
+            if ev == "renamed" and kw["dst"] == self.remote:
+                self.flip(self.remote)
+        self.c.fault("ftp", f)
+        with self.assertRaises(vwa.AgentError) as cm:
+            agent(self.c).upload(self.new, self.remote, attempts=1)
+        self.assertIn(self.remote + ".vwaold", str(cm.exception))
+        self.assertEqual(self.c.get(self.remote + ".vwaold"), b"previous")
+
+    def test_equal_size_staged_corruption_is_never_published(self):
+        part = self.remote + ".part"
+        hit = [1]
+
+        def f(ev, **kw):
+            if hit[0] and ev == "cmd" and kw["cmd"] == "SIZE" and kw["arg"] == part:
+                hit[0] = 0
+                self.flip(part)
+        self.c.fault("ftp", f)
+        st = agent(self.c).upload(self.new, self.remote)
+        self.assertEqual(self.c.get(self.remote), self.new)
+        self.assertEqual(st["verified"], "sha256-readback")
+        self.assertIsNone(self.c.get(self.remote + ".vwaold"))
+
+    def test_clean_legacy_upload_is_verified_by_readback(self):
+        st = agent(self.c).upload(self.new, self.remote)
+        self.assertEqual((st["verified"], self.c.get(self.remote)), ("sha256-readback", self.new))
+        self.assertIsNone(self.c.get(self.remote + ".vwaold"))
+
+
+MARK = "zqmarkerq"
+MARK_HEX = MARK.encode().hex()
+
+
+class MetadataLog(unittest.TestCase):
+    """A4: persisted logs carry metadata only; synthetic markers in both directions never reach them."""
+
+    def logged(self, d):
+        return "".join(open(os.path.join(d, n), encoding="utf-8").read() for n in sorted(os.listdir(d)))
+
+    def assert_clean(self, *texts):
+        for t in texts:
+            for m in (MARK, MARK.upper(), MARK_HEX):
+                self.assertNotIn(m, t)
+
+    def test_no_marker_reaches_the_command_log(self):
+        c = console()
+        self.addCleanup(c.shutdown)
+        c.fault("pair_secret", (MARK_HEX * 8)[:64])
+        orig = vwa.cmdlog
+        printed = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(vwa, "CMDLOG_DIR", d), \
+                mock.patch.object(vwa, "cmdlog", lambda host, *a, **kw: orig("console-under-test", *a, **kw)), \
+                contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            a = agent(c)
+            a.raw(f"log {MARK} wrapped request")                     # carries @<id>
+            ok, txt = a.call(f"{MARK}cmd arg")                        # ERR reply echoes the marker
+            self.assertFalse(ok)
+            j = json.loads(a.raw(f"pair {MARK}id observe"))          # pairing reply carries a secret
+            self.assertIn(MARK_HEX, j["secret"])
+            c.fault("drop_reply", {"log": 1})
+            a.raw(f"log {MARK} lost reply")                          # resolved through req
+            a.mkdir(f"/ux0:/data/{MARK}")
+            a.upload(b"payload", f"/ux0:/data/{MARK}/{MARK}.bin")
+            with self.assertRaises(ftplib.error_perm):
+                a.get(f"/ux0:/data/{MARK}-missing")
+            a.close_conn()
+            c.fault("close_mid_payload", 10)
+            with contextlib.suppress(vwa.AgentError):
+                a.screenshot()
+            text = self.logged(d)
+        self.assert_clean(text, printed.getvalue())
+        self.assertRegex(text, r" > op=log rid=\w+\.\d+")           # metadata is still there
+        self.assertRegex(text, r" < op=pair .*result=OK")
+        self.assertRegex(text, r" ftp> op=STOR")
+
+    def test_job_journal_and_output_keep_no_reply_text(self):
+        c = console()
+        self.addCleanup(c.shutdown)
+        other = agent(c)
+        other.own_acquire(f"{MARK}holder", 30)                        # the refusal names this holder
+        with tempfile.TemporaryDirectory() as d:
+            jp = os.path.join(d, "j.json")
+            out = []
+            with self.assertRaises(vwa.JobError):
+                vwa.Job(agent(c), {"steps": [{"op": "launch", "titleid": "ABCD12345", "timeout": 1}]}, jp,
+                        out=out.append).run()
+            journal = open(jp).read()
+        self.assert_clean(journal, "\n".join(out))
+        st = json.loads(journal)["steps"][0]
+        self.assertEqual((st["status"], st["error"]), ("failed", "AgentError E_OWNED"))
+
+
+class JobOutcomes(unittest.TestCase):
+    """A5: an accepted launch/close is never recorded as failed nor dispatched again."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.c = console()
+        self.addCleanup(self.c.shutdown)
+        self.jp = os.path.join(self.tmp, "j.json")
+        self.spec = {"steps": [{"op": "launch", "titleid": "ABCD12345", "timeout": 1}]}
+
+    def job(self, **kw):
+        return vwa.Job(agent(self.c), self.spec, self.jp, out=lambda s: None, **kw)
+
+    def status(self):
+        return json.load(open(self.jp))["steps"][0]["status"]
+
+    def test_accepted_launch_without_completion_is_not_failed_or_resent(self):
+        self.c.fault("launch_noop")
+        with self.assertRaises(vwa.JobError):
+            self.job().run()
+        self.assertEqual(self.status(), "accepted")
+        with self.assertRaises(vwa.JobError):
+            self.job(retry_unknown=True).run()                     # not even when unknown steps may be re-sent
+        self.assertEqual(count(self.c, "launch"), 1)
+        self.c.apps.append("ABCD12345")                            # positive evidence appears
+        j = self.job().run()
+        self.assertEqual(j["steps"][0]["status"], "done")
+        self.assertEqual(count(self.c, "launch"), 1)
+
+    def test_lost_observation_after_acceptance_is_not_failed(self):
+        with mock.patch.object(vwa.Agent, "running", side_effect=ConnectionResetError("observation lost")):
+            with self.assertRaises(vwa.JobError):
+                self.job().run()
+        self.assertEqual(self.status(), "accepted")
+        self.assertEqual(count(self.c, "launch"), 1)
+
+    def test_resume_without_enumeration_does_not_resolve(self):
+        self.c.fault("launch_noop")
+        with self.assertRaises(vwa.JobError):
+            self.job().run()
+        self.c.apps.append("ABCD12345")
+        self.c.fault("apps_ret", -2147352567)                      # AppMgr failed: no positive evidence
+        with self.assertRaises(vwa.JobError):
+            self.job().run()
+        self.assertEqual((self.status(), count(self.c, "launch")), ("accepted", 1))
+
+    def test_rejected_launch_is_failed_and_may_be_sent_again(self):
+        other = agent(self.c)
+        other.own_acquire("someone", 30)
+        with self.assertRaises(vwa.JobError):
+            self.job().run()
+        self.assertEqual(self.status(), "failed")
+        other.own_release()
+        self.assertEqual(self.job().run()["steps"][0]["status"], "done")
+
+    def test_close_checks_enumeration_before_any_input(self):
+        a = agent(self.c)
+        a.launch("ABCD12345", wait=2)
+        self.c.crash_app("ABCD12345")
+        self.c.fault("apps_ret", -2147352567)
+        with self.assertRaises(vwa.AgentError):
+            a.close("ABCD12345", wait=1)
+        self.assertEqual((count(self.c, "touch"), count(self.c, "close")), (0, 0))
 
 
 if __name__ == "__main__":

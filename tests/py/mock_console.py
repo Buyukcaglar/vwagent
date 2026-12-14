@@ -406,9 +406,12 @@ class Console:
         if name == "state":
             fg = self.crashed or self.fg
             fs = "crashed" if self.crashed else ("suspended" if self.suspended else "home") if fg == "main" else "app"
-            return "OK " + json.dumps({"version": a["version"], "uptime_ms": int((time.monotonic() - self.boot_time) * 1000), "foreground": fg,
-                                       "foreground_state": fs, "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps],
-                                       "suspended": [{"titleid": t, "pid": 5, "status": "0x00000000"} for t in self.suspended]})
+            st = {"version": a["version"], "uptime_ms": int((time.monotonic() - self.boot_time) * 1000), "foreground": fg,
+                  "foreground_state": fs, "apps": [{"titleid": t, "pid": 1, "appid": 1} for t in self.apps],
+                  "suspended": [{"titleid": t, "pid": 5, "status": "0x00000000"} for t in self.suspended]}
+            if self.faults.get("apps_ret") is not None:      # AppMgr enumeration failed: no positive evidence
+                st["apps_ret"], st["apps"] = self.faults["apps_ret"], []
+            return "OK " + json.dumps(st)
         if name == "reboot":
             if p2 and not self._owner_ok(sess):
                 return self._owned()
@@ -523,6 +526,10 @@ class Console:
                 self.ldr_rec = rec
                 self.loader.update(active=rec.active, pending=rec.pending, failed=rec.failed, tries=rec.tries)
             return "OK " + json.dumps({"done": r == 1, "active": rec.active, "pending": rec.pending, "booted": booted})
+        if name == "pair":
+            w = arg.split()
+            return "OK " + json.dumps({"id": w[0] if w else "k", "scopes": w[1] if len(w) > 1 else "observe",
+                                       "secret": self.faults.get("pair_secret") or secrets.token_hex(32)})
         if name == "capture":
             w = [int(x) for x in arg.split() if x.isdigit()]
             step = 1
@@ -619,6 +626,22 @@ class FtpSession:
     def reply(self, s):
         self.c.sendall(s.encode() + b"\r\n")
 
+    def vs(self, agent_reply, vitashell_reply):
+        """VitaShell's ftpvita answers DELE/MKD/RMD/RNTO with 226 and words missing files differently
+        (VitaShell/ftpvita/ftpvita.c); the agent's FTP server answers like the agent."""
+        return agent_reply if self.is_agent else vitashell_reply
+
+    def refused(self, event, p):
+        """Fault hook for a read or delete: 'deny' -> 550 Access denied, 'busy' -> 450."""
+        r = self.ev(event, path=p)
+        if r == "deny":
+            self.reply("550 Access denied")
+            return True
+        if r == "busy":
+            self.reply("450 Replacement in progress")
+            return True
+        return False
+
     def ev(self, event, **kw):
         self.con.events.append(("ftp", event, kw))
         f = self.con.faults.get("ftp")
@@ -667,6 +690,8 @@ class FtpSession:
                 self.reply("331 vwa1 " + secrets.token_hex(16) if self.v4 and arg not in ("anonymous",) else "331 Any password")
             elif cmd == "PASS":
                 self.reply("230 Logged in")
+            elif cmd == "FEAT" and not self.is_agent:
+                self.reply("211-extensions\r\n REST STREAM\r\n UTF8\r\n211 end")
             elif cmd == "FEAT":
                 extra = "\r\n HASH SHA-256*\r\n SITE PUBLISH\r\n SITE HASH\r\n SITE OWN" if self.v4 else ""
                 if self.v4 and self.con.ftp_stage:
@@ -699,33 +724,37 @@ class FtpSession:
                     self.rest = int(arg)
                     self.reply(f"350 Restarting at {arg}")
             elif cmd == "SIZE":
+                if self.refused("size", self.path(arg)):
+                    continue
                 b = fs.files.get(self.path(arg))
-                self.reply("550 No such file" if b is None else f"213 {len(b)}")
+                self.reply(self.vs("550 No such file", "550 File does not exist.") if b is None else f"213 {len(b)}")
             elif cmd == "RETR":
                 self.retr(self.path(arg))
             elif cmd in ("STOR", "APPE"):
                 self.stor(self.path(arg), cmd == "APPE")
             elif cmd == "DELE":
                 p = self.path(arg)
-                self.ev("dele", path=p)
+                if self.refused("dele", p):
+                    continue
                 if fs.files.pop(p, None) is None:
-                    self.reply("550 Cannot delete (0x80010002)")
+                    self.reply(self.vs("550 Cannot delete (0x80010002)", "550 Could not delete file."))
                 else:
-                    self.reply("250 Deleted")
+                    self.ev("deleted", path=p)       # 'drop_ctrl' here: deleted, reply lost
+                    self.reply(self.vs("250 Deleted", "226 File deleted."))
             elif cmd == "MKD":
                 p = self.path(arg)
                 if p in fs.dirs:
-                    self.reply("550 Cannot create directory (0x80010011)")
+                    self.reply(self.vs("550 Cannot create directory (0x80010011)", "550 Could not create directory."))
                 else:
                     fs.mkdirs(p)
-                    self.reply(f'257 "{p}" created')
+                    self.reply(self.vs(f'257 "{p}" created', "226 Directory created."))
             elif cmd == "RMD":
                 p = self.path(arg)
                 if p not in fs.dirs or any(k.startswith(p + "/") for k in fs.dirs | fs.files.keys()):
                     self.reply("550 Directory missing or nonempty")
                 else:
                     fs.dirs.remove(p)
-                    self.reply("250 Removed")
+                    self.reply(self.vs("250 Removed", "226 Directory deleted."))
             elif cmd == "LIST":
                 p = self.path(arg or ".")
                 if p not in fs.dirs and p != "/":
@@ -746,7 +775,7 @@ class FtpSession:
                     self.rnfr = p
                     self.reply("350 Ready for RNTO")
                 else:
-                    self.reply("550 No such file")
+                    self.reply(self.vs("550 No such file", "550 File does not exist."))
             elif cmd == "RNTO":
                 p = self.path(arg)
                 if not self.rnfr or p in fs.files:      # Vita: rename does not replace
@@ -757,7 +786,7 @@ class FtpSession:
                     else:
                         fs.files[p] = fs.files.pop(self.rnfr)
                         self.ev("renamed", src=self.rnfr, dst=p)
-                        self.reply("250 Renamed")
+                        self.reply(self.vs("250 Renamed", "226 Rename completed."))
                 self.rnfr = None
             elif cmd == "HASH" and self.v4:
                 self.hash(self.path(arg), 0, 0)
@@ -813,10 +842,12 @@ class FtpSession:
         return d
 
     def retr(self, p):
-        b = self.con.fs.files.get(p)
         rest, self.rest = self.rest or 0, None
+        if self.refused("retr", p):
+            return
+        b = self.con.fs.files.get(p)
         if b is None:
-            self.reply("550 Cannot open file (0x80010002)")
+            self.reply(self.vs("550 Cannot open file (0x80010002)", "550 File not found."))
             return
         if rest > len(b):
             self.reply(f"554 REST offset {rest} is beyond the end of the file")

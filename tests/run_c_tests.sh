@@ -19,6 +19,7 @@ declare -A DEPS=(
   [test_owner]="$P/owner.c $P/proto.c"
   [test_auth]="$P/auth.c $P/sha256.c $P/proto.c"
   [test_ldrrec]=""
+  [test_netwatch]=""
   [test_dispatch]="$P/dispatch.c $P/reqtab.c $P/owner.c $P/auth.c $P/sha256.c $P/proto.c"
 )
 TSAN="test_ftp test_gesture test_lease test_owner test_auth"

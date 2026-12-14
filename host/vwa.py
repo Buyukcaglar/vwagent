@@ -80,23 +80,77 @@ def _cmdlog_dir():
 
 CMDLOG_DIR = _cmdlog_dir()
 _CMDLOG_LOCK = threading.Lock()
-_SECRET = re.compile(r"^(auth|own|pair|keys|revoke|pass)\b", re.I)
+# Operation classes the command log may name. Anything else is logged as "other": the log never carries command
+# arguments, reply text, paths or exception messages (audit 2026-12-14 A4), only metadata.
+_CMD_OPS = frozenset(
+    "hello ping help state stats caps diag touchdiag fbdiag req keys screenshot capture quit launch close press hold "
+    "release touch swipe screen keepawake reboot disable enable log measure own pair revoke authmode auth update "
+    "touchrec".split())
+_FTP_OPS = frozenset(
+    "USER PASS FEAT TYPE OPTS NOOP MODE STRU PWD CWD PASV REST SIZE MDTM RETR STOR APPE DELE MKD RMD LIST RNFR RNTO "
+    "HASH SITE QUIT".split())
+_SITE_OPS = frozenset("HASH PUBLISH STAGE COMMIT UNSTAGE OWN".split())
+_META_VALUE = re.compile(r"[A-Za-z0-9_.:-]{1,48}")
 
 
-def cmdlog(host, kind, text=""):
-    """Append one line per command, reply and connection (UTC ms, pid, host). After a console crash the last
-    lines across all client processes show what reached it last. Credentials are not written."""
-    if not CMDLOG_DIR or host in ("127.0.0.1", "localhost", "::1"):   # test servers, never a console
+def _op_class(text, ftp=False):
+    """(operation class, request id) of a command line: names from a fixed set only, never arguments."""
+    w = text.split(" ", 2)
+    rid = None
+    if w and w[0].startswith("@"):
+        rid = w[0][1:] if re.fullmatch(r"[0-9a-f]{1,32}\.[0-9]{1,10}", w[0][1:]) else "invalid"
+        w = w[1:]
+    name = w[0] if w else ""
+    if ftp:
+        name = name.upper()
+        if name == "SITE":
+            sub = w[1].split(" ", 1)[0].upper() if len(w) > 1 else ""
+            return ("SITE-" + sub if sub in _SITE_OPS else "SITE"), rid
+        return (name if name in _FTP_OPS else "other"), rid
+    return (name if name in _CMD_OPS else "other"), rid
+
+
+def _reply_class(reply):
+    """OK, ERR, or the agent's E_ code: no reply text."""
+    if reply == "OK" or reply.startswith("OK "):
+        return "OK"
+    w = reply.split()
+    if len(w) > 1 and w[0] == "ERR" and re.fullmatch(r"E_[A-Z0-9_]{1,32}", w[1]):
+        return w[1]
+    return "ERR" if w[:1] == ["ERR"] else "other"
+
+
+_CMDLOG_SKIP = ("127.0.0.1", "localhost", "::1")    # test servers, never a console
+
+
+def cmdlog(host, kind, text="", **meta):
+    """Append one metadata line per command, reply and connection (UTC ms, pid, host, direction, operation class,
+    request id, sizes, timing, result class). After a console crash the last lines across all client processes
+    show what reached it last. A command line passed as `text` is reduced to its operation class and request id;
+    arguments, replies and exception details are never written (A4)."""
+    if not CMDLOG_DIR or host in _CMDLOG_SKIP:
         return
-    if _SECRET.match(text):
-        text = text.split(" ", 1)[0] + " <redacted>"
+    if text:
+        op, rid = _op_class(text, ftp=kind.startswith("ftp"))
+        meta = dict({"op": op, "rid": rid}, **meta)
+    fields = []
+    for k, v in meta.items():
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            v = str(v)
+            if not _META_VALUE.fullmatch(v):
+                v = "other"
+        elif isinstance(v, float):
+            v = f"{v:.1f}"
+        fields.append(f"{k}={v}")
     t = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
     try:
         os.makedirs(CMDLOG_DIR, exist_ok=True)
         with _CMDLOG_LOCK, open(os.path.join(CMDLOG_DIR, time.strftime("%Y%m%d", time.gmtime(t)) + ".log"), "a",
                   encoding="utf-8") as f:
-            f.write(f"{stamp} {os.getpid()} {host} {kind} {text[:200]}\n")
+            f.write(f"{stamp} {os.getpid()} {host} {kind} {' '.join(fields)}\n")
     except OSError:
         pass
 
@@ -206,14 +260,66 @@ def _verification_timeout(f, size):
             sock.settimeout(timeout)
 
 
+# ---------- shared FTP reply policy (audit 2026-12-14 A3) ----------
+# DELE completion: RFC 959 says 250, ftplib also takes 200, VitaShell's ftpvita answers 226
+# (VitaShell/ftpvita/ftpvita.c cmd_DELE_func). ftplib.FTP.delete raises error_reply on 226 *after* the server
+# deleted the file, so every client here deletes through ftp_delete().
+DELE_DONE = ("200", "226", "250")
+# Replies that say a path does not exist: vwagent ("550 No such file", "550 Cannot open file (0x80010002)"),
+# VitaShell ("550 File not found.", "550 File does not exist."). Any other refusal is not proof of absence.
+_MISSING = re.compile(r"no such file|file not found|file does not exist|0x80010002", re.I)
+# A reply that may never have arrived: the server may or may not have acted.
+LOST_REPLY = (OSError, EOFError, ftplib.error_reply, ftplib.error_proto)
+
+
+class RecoveryNeeded(AgentError):
+    """A replacement stopped with recoverable copies left on the console; .paths names them."""
+
+    def __init__(self, msg, paths=()):
+        super().__init__(msg)
+        self.paths = list(paths)
+
+
+def ftp_failure(exc):
+    """Classify an FTP failure: 'missing' (the server said the path does not exist), 'denied' (any other
+    permanent refusal), 'busy' (a temporary refusal) or 'ambiguous' (no usable reply)."""
+    if isinstance(exc, ftplib.error_perm):
+        return "missing" if str(exc).startswith("550") and _MISSING.search(str(exc)) else "denied"
+    if isinstance(exc, ftplib.error_temp):
+        return "busy"
+    return "ambiguous"
+
+
+def ftp_delete(f, remote):
+    """DELE under the shared reply policy. Raises error_perm/error_temp for a refusal, error_reply for an
+    unexpected completion, OSError/EOFError when the reply was lost (see Agent.rm for reconciliation)."""
+    reply = f.sendcmd(f"DELE {remote}")
+    if reply[:3] not in DELE_DONE:
+        raise ftplib.error_reply(reply)
+    return reply
+
+
 def size_if_present(f, remote):
-    """SIZE on an existing FTP connection, returning None for a missing path."""
+    """SIZE on an existing FTP connection, returning None only for a path the server says is missing. A denied,
+    busy or unanswered SIZE raises: it is not evidence of absence."""
     try:
         return f.size(remote)
     except ftplib.error_perm as e:
-        if not str(e).startswith("550"):
+        if ftp_failure(e) != "missing":
             raise
         return None
+
+
+def readback_sha256(f, remote, io_counter=None):
+    """SHA-256 of a remote file streamed through RETR (servers without HASH)."""
+    digest = hashlib.sha256()
+
+    def update(b):
+        digest.update(b)
+        if io_counter is not None:
+            io_counter["ftp_in"] += len(b)
+    f.retrbinary(f"RETR {remote}", update, blocksize=65536)
+    return digest.hexdigest()
 
 
 def _read_metadata(read):
@@ -318,7 +424,7 @@ class Agent:
     def connect(self):
         with self._lock:
             self.close_conn()
-            cmdlog(self.host, "connect", str(self.cmd_port))
+            cmdlog(self.host, "connect", port=self.cmd_port)
             self.sock = socket.create_connection((self.host, self.cmd_port), timeout=self.timeout)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.rfile = self.sock.makefile("rb")
@@ -328,18 +434,23 @@ class Agent:
     def _send_line(self, line, timeout=None):
         self.sock.settimeout(timeout or self.timeout)
         b = line.encode() + b"\n"
-        cmdlog(self.host, ">", line)
+        self._last_op = _op_class(line) + (time.monotonic(),)
+        cmdlog(self.host, ">", op=self._last_op[0], rid=self._last_op[1], bytes=len(b))
         self.sock.sendall(b)
         self.io["cmd_out"] += len(b)
         self._last_io = time.monotonic()
 
     def _read_line(self):
+        op, rid, sent = getattr(self, "_last_op", ("other", None, time.monotonic()))
+        ms = int((time.monotonic() - sent) * 1000)
         try:
             r = self.rfile.readline(65536)
         except OSError as exc:
-            cmdlog(self.host, "<!", repr(exc))
+            cmdlog(self.host, "<!", op=op, rid=rid, ms=ms, error=type(exc).__name__)
             raise
-        cmdlog(self.host, "<", r[:120].decode(errors="replace").rstrip("\r\n") if r else "(closed)")
+        cmdlog(self.host, "<", op=op, rid=rid, ms=int((time.monotonic() - sent) * 1000), bytes=len(r),
+               result=_reply_class(r.decode(errors="replace").rstrip("\r\n")) if r.endswith(b"\n") else
+               "closed" if not r else "truncated")
         if not r:
             raise ConnectionError("connection closed by the agent")
         if not r.endswith(b"\n"):
@@ -645,9 +756,12 @@ class Agent:
             return "foreground"
         return "exited"
 
-    def launch(self, titleid, keep_others=False, wait=20):
-        """Launch; with wait > 0, returns once titleid is in the running list (CompletionTimeout otherwise)."""
+    def launch(self, titleid, keep_others=False, wait=20, accepted=None):
+        """Launch; with wait > 0, returns once titleid is in the running list (CompletionTimeout otherwise).
+        accepted(reply) is called as soon as the agent has acknowledged the command, before the wait."""
         r = self.raw(f"launch {titleid}" + (" keep" if keep_others else ""))
+        if accepted:
+            accepted(r)
         if wait:
             deadline = time.monotonic() + wait
             while titleid not in self.running():
@@ -747,12 +861,15 @@ class Agent:
             time.sleep(0.3)
         return t
 
-    def close(self, titleid="", wait=10):
+    def close(self, titleid="", wait=10, accepted=None):
         """Close one app (or all); waits until it is gone from the running list and the screen. Agents with
         kernel API 8 also wait (up to 10 s) for the app's process to exit before replying, so its files are free;
         "OK closed (pid ... still exiting ...)" means it had not exited by then. Kernel API 9 agents also end
-        auto-suspended apps (see suspended())."""
+        auto-suspended apps (see suspended()). No input (crash-dialog touch) is sent unless the app enumeration
+        succeeded. accepted(reply) is called once the close command is acknowledged."""
         st = self.state()
+        if st.get("apps_ret", 0) < 0:      # A5: no positive app evidence, so no input either
+            raise AgentError(f"cannot close apps: AppMgr returned {st['apps_ret']}")
         dead = self.crashed(st)
         dismissed = None
         if dead and (not titleid or titleid == dead):
@@ -772,6 +889,8 @@ class Agent:
             return dismissed or "nothing to close"
         before = [titleid] if titleid else tracked
         r = self.raw(f"close {titleid}".strip())
+        if accepted:
+            accepted(r)
         if wait:
             if "still exiting" in r:
                 raise CompletionTimeout(f"close {titleid or '(all)'}: {r}")
@@ -1038,7 +1157,11 @@ class Agent:
             if not self.lock_screen_showing():
                 # twice, a second apart: the peel animation can pass through dark frames
                 if self.probe() >= 2 and self.system_dialog() and (time.sleep(1.0) or self.system_dialog()):
-                    if boot and boot == self.rebooted_boot:
+                    # A6 (audit 2026-12-14): the box is identified as the reboot message only for this
+                    # client's own reboot, once, and only with nothing but the home screen behind it (a crash
+                    # dialog has the same pixels). Anything else is reported, never dismissed.
+                    own, self.rebooted_boot = bool(boot) and boot == self.rebooted_boot, None
+                    if own and self._home_screen_only():
                         # The agent's reboot (scePowerRequestColdReset in SceShell) always leaves "did not power
                         # off correctly" behind the lock screen; a power-menu power-off does not. Keep a picture.
                         shot = os.path.join(tempfile.gettempdir(), f"vwa-postreboot-dialog-{boot[:8]}.png")
@@ -1054,6 +1177,16 @@ class Agent:
                 time.sleep(POST_PEEL_QUIET_S)
                 return True
         raise AgentError("lock screen still showing after the swipe")
+
+    def _home_screen_only(self):
+        """True only when the state positively shows no app running, suspended or crashed."""
+        try:
+            st = self.state()
+        except (OSError, AgentError):
+            return False
+        apps = st.get("apps")
+        return (isinstance(apps, list) and not apps and st.get("apps_ret", 0) >= 0
+                and st.get("foreground_state") not in ("crashed", "suspended") and not self.suspended(st))
 
     # ---------- boot ----------
     def _boot_mark(self):
@@ -1140,9 +1273,10 @@ class Agent:
             f = ftplib.FTP()
             f.encoding = "utf-8"    # also on Python 3.8
             put = f.putcmd
-            f.putcmd = lambda line, _put=put, _h=self.host: (cmdlog(_h, "ftp>", line), _put(line))[1]
+            f.putcmd = lambda line, _put=put, _h=self.host: (cmdlog(_h, "ftp>", op=_op_class(line, ftp=True)[0]),
+                                                             _put(line))[1]
             try:
-                cmdlog(self.host, "ftp-connect", str(self.ftp_port))
+                cmdlog(self.host, "ftp-connect", port=self.ftp_port)
                 f.connect(self.host, self.ftp_port, timeout=self.ftp_timeout)
                 if self.key:
                     kid, sec = self.key
@@ -1348,38 +1482,44 @@ class Agent:
             return False
         if has_hash:
             return self.remote_hash(f, remote, size=size) == sha
-        digest = hashlib.sha256()
+        return readback_sha256(f, remote, self.io) == sha
 
-        def readback(b):
-            digest.update(b)
-            self.io["ftp_in"] += len(b)
-        f.retrbinary(f"RETR {remote}", readback, blocksize=65536)
-        return digest.hexdigest() == sha
+    def _remote_sha(self, f, remote, size, has_hash):
+        """Digest of a remote file: the server's HASH, or the bytes streamed back (never SIZE alone)."""
+        if has_hash:
+            return self.remote_hash(f, remote, size=size)
+        return readback_sha256(f, remote, self.io)
 
-    def upload(self, src, remote, resume=True, attempts=None, progress=None):
+    def upload(self, src, remote, resume=True, attempts=None, progress=None, expect_sha=None):
         """Stream a path or bytes, verifying a saved prefix before resume. New agents reserve the destination
         and publish the persisted bytes under a digest check. Older agents use .part and SITE PUBLISH or rename.
         Progress reports the current position, while moved includes bytes resent on retries. timings_s
-        includes all attempts. The publish round trip includes the server's hash during COMMIT."""
+        includes all attempts. The publish round trip includes the server's hash during COMMIT.
+        expect_sha: the intended SHA-256 (e.g. from a build manifest); a source with other bytes is refused before
+        anything is sent. Staged and final bytes are verified by the server's HASH or a streamed readback."""
         times = _TransferTimes()
         if not remote or any(c in remote for c in "\r\n\0") or len(("/" + remote.lstrip("/")).encode()) > 511:
             raise AgentError(f"invalid or overlong FTP destination: {remote!r}")
         # Also coordinate host workers talking to older servers that lack a reservation protocol.
         _, target = _ftp_path(remote)
         with _destination_lock(f"{self.host.lower()}:{self.ftp_port}/{target.decode()}"):
-            result = self._upload(src, remote, resume, attempts or self.transfer_attempts, progress, times)
+            result = self._upload(src, remote, resume, attempts or self.transfer_attempts, progress, times, expect_sha)
         result["timings_s"] = times.seconds()
         return result
 
-    def _upload(self, src, remote, resume, attempts, progress, times):
+    def _upload(self, src, remote, resume, attempts, progress, times, expect_sha=None):
         with times.phase("verify"):
             if isinstance(src, (bytes, bytearray, memoryview)):
                 data = bytes(src)
                 size, sha = len(data), hashlib.sha256(data).hexdigest()
                 opener = lambda: io.BytesIO(data)
             else:
+                # a source that changes after hashing is caught by the staged and final digest checks
                 size, sha = os.path.getsize(src), file_sha256(src)
                 opener = lambda: open(src, "rb")
+        if expect_sha and sha != expect_sha.lower():
+            raise AgentError(f"{remote}: source SHA-256 {sha[:16]} differs from the intended {expect_sha[:16]}; "
+                             f"nothing sent")
         moved, off, last = 0, 0, None
         ranges = []
         uncertain = False
@@ -1411,15 +1551,18 @@ class Agent:
                                 f.sendcmd("SITE UNSTAGE")
                             if not matched:
                                 if not staged and size_if_present(f, remote + ".vwaold") is not None:
-                                    raise AgentError(f"{remote}: check the interrupted replacement and recover {remote}.vwaold")
+                                    raise RecoveryNeeded(f"{remote}: check the interrupted replacement and recover "
+                                                         f"{remote}.vwaold", [remote, remote + ".vwaold"])
                                 break
                             return {"bytes": size, "moved": moved, "resumed_from": off, "sha256": sha,
                                     "repeated_bytes": _repeated_bytes(ranges), "attempts": attempt + 1,
-                                    "verified": "sha256", "reconciled": True}
+                                    "verified": "sha256" if staged or has_hash else "sha256-readback",
+                                    "reconciled": True}
                         uncertain = False
 
                     if not staged and size_if_present(f, remote + ".vwaold") is not None:
-                        raise AgentError(f"{remote}: recover existing {remote}.vwaold before uploading")
+                        raise RecoveryNeeded(f"{remote}: recover existing {remote}.vwaold before uploading",
+                                             [remote, remote + ".vwaold"])
                     off = 0
                     if resume and has_hash:
                         with times.phase("verify"):
@@ -1456,8 +1599,10 @@ class Agent:
                     with times.phase("verify"):
                         if f.size(part) != size:
                             raise ConnectionError(f"{part}: size differs after the transfer")
-                        if not staged and has_hash and self.remote_hash(f, part, size=size) != sha:
-                            f.delete(part)
+                        # the staged copy must be the intended bytes before anything is moved aside; a server
+                        # without HASH is read back (SITE COMMIT servers check the digest themselves)
+                        if not staged and self._remote_sha(f, part, size, has_hash) != sha:
+                            ftp_delete(f, part)
                             raise ConnectionError(f"{part}: SHA-256 differs after the transfer")
 
                     uncertain = True
@@ -1469,22 +1614,34 @@ class Agent:
                             if not staged or not str(e).startswith("554 SHA-256 mismatch"):
                                 raise
                             uncertain = False
-                            f.delete(part)
+                            ftp_delete(f, part)
                             raise ConnectionError(f"{part}: SHA-256 differs after the transfer") from e
                         if staged and reply != f"250 {sha}":
                             raise AgentError(f"unexpected SITE COMMIT confirmation: {reply}")
                     else:
                         with times.phase("publish"):
                             saved_old = legacy_publish(f, part, remote, self.ftp)
+                    old = remote + ".vwaold" if not staged and not has_pub and saved_old else None
                     with times.phase("confirm"):
-                        if f.size(remote) != size or (not staged and has_hash and self.remote_hash(f, remote, size=size) != sha):
-                            raise AgentError(f"{remote}: published file does not match")
-                    if not staged and not has_pub and saved_old:
-                        with times.phase("publish"), contextlib.suppress(ftplib.error_perm):
-                            f.delete(remote + ".vwaold")
-                return {"bytes": size, "moved": moved, "resumed_from": off, "sha256": sha,
-                        "repeated_bytes": _repeated_bytes(ranges), "attempts": attempt + 1,
-                        "verified": "sha256" if staged or has_hash else "size"}
+                        # final bytes against the intended digest: HASH where offered, else a streamed readback.
+                        # SIZE alone never releases the previous version.
+                        # (SITE COMMIT: the server hashed the closed file, echoed the digest checked above and
+                        # renamed it in one step, so its digest is the final one)
+                        if f.size(remote) != size or (not staged and self._remote_sha(f, remote, size, has_hash) != sha):
+                            uncertain = False
+                            raise RecoveryNeeded(f"{remote}: published file does not match the intended SHA-256"
+                                                 + (f"; previous version kept at {old}" if old else ""),
+                                                 [remote] + ([old] if old else []))
+                    left = None
+                    if old:
+                        with times.phase("publish"):
+                            left = self._discard_rollback(f, old)
+                result = {"bytes": size, "moved": moved, "resumed_from": off, "sha256": sha,
+                          "repeated_bytes": _repeated_bytes(ranges), "attempts": attempt + 1,
+                          "verified": "sha256" if staged or has_hash else "sha256-readback"}
+                if left:
+                    result["rollback_left"] = left
+                return result
             except ftplib.error_temp as e:
                 if str(e).startswith("452"):
                     raise StorageFull(f"{remote}: {e}") from e
@@ -1494,6 +1651,21 @@ class Agent:
             if attempt + 1 < attempts:
                 time.sleep(min(1 + attempt, 5))
         raise AgentError(f"upload {remote}: failed after {attempts} attempts: {last}")
+
+    def _discard_rollback(self, f, old):
+        """Remove a rollback copy after the new file was verified. A refusal or lost reply leaves it in place
+        (returned, so the caller can report it); a lost reply is reconciled on a new connection, not re-sent."""
+        try:
+            ftp_delete(f, old)
+            return None
+        except (ftplib.error_perm, ftplib.error_temp):
+            return old
+        except LOST_REPLY:
+            try:
+                with contextlib.closing(self.ftp()) as clean:
+                    return None if size_if_present(clean, old) is None else old
+            except ftplib.all_errors:
+                return old
 
     def put(self, local_or_bytes, remote):
         """Upload a file (path) or bytes; returns the size. Streams and verifies (see upload)."""
@@ -1508,8 +1680,24 @@ class Agent:
             return _read_metadata(lambda: size_if_present(f, remote)) is not None
 
     def rm(self, remote):
-        with self.ftp() as f:
-            f.delete(remote)
+        """Delete one file. A refusal raises (error_perm: missing or denied, see ftp_failure). A lost reply is
+        reconciled on a new connection and never re-sent: confirmed absent -> success, else OutcomeUnknown."""
+        try:
+            with self.ftp() as f:
+                return ftp_delete(f, remote)
+        except (ftplib.error_perm, ftplib.error_temp):
+            raise
+        except LOST_REPLY as e:
+            try:
+                with self.ftp() as f:
+                    gone = size_if_present(f, remote) is None
+            except ftplib.all_errors as e2:
+                raise OutcomeUnknown(f"DELE {remote}: reply lost and the file could not be checked ({type(e2).__name__})",
+                                     line="DELE", state="unconfirmed") from e
+            if not gone:
+                raise OutcomeUnknown(f"DELE {remote}: reply lost and the file is still there; not re-sent",
+                                     line="DELE", state="present") from e
+            return "reconciled: deleted"
 
     def mkdir(self, remote):
         with self.ftp() as f:
@@ -1563,10 +1751,11 @@ def legacy_publish(f, part, remote, reconnect):
             try:
                 with contextlib.closing(reconnect()) as clean:
                     if size_if_present(clean, remote) is not None:
-                        raise AgentError(f"{remote}: both versions present, check {old}")
+                        raise RecoveryNeeded(f"{remote}: both versions present, check {old}", [remote, old])
                     clean.rename(old, remote)
             except ftplib.all_errors as exc:
-                raise AgentError(f"{remote}: rollback unconfirmed, check {old}: {exc}") from exc
+                raise RecoveryNeeded(f"{remote}: rollback unconfirmed ({type(exc).__name__}), check {old}",
+                                     [remote, old]) from exc
         raise
     return had
 
@@ -1648,10 +1837,20 @@ def validate_job(spec):
     return steps
 
 
+def _error_meta(e):
+    """What a journal keeps of an error: its class and the agent's E_ code, never message or reply text (A4)."""
+    code = e.code if isinstance(e, AgentError) else None
+    state = getattr(e, "state", None)
+    return " ".join([type(e).__name__] + [x for x in (code, state) if isinstance(x, str) and _META_VALUE.fullmatch(x)])
+
+
 class Job:
     """Runs a JSON job spec step by step and keeps a journal (JSON, rewritten atomically after each event), so an
     interrupted run can be resumed: finished steps are skipped, uploads resume, and a mutation whose outcome was
-    not confirmed is checked against the console's state, never blindly repeated (--retry-unknown to force)."""
+    not confirmed is checked against the console's state, never blindly repeated (--retry-unknown to force).
+    A launch or close the agent acknowledged is recorded as "accepted" at once; if its completion is not seen
+    (timeout, lost observation) it stays "accepted", is never sent again (not even with --retry-unknown) and
+    is resolved only by positive app-enumeration evidence. "failed" means a confirmed refusal (nothing ran)."""
 
     def __init__(self, agent, spec, journal_path, retry_unknown=False, out=print):
         self.a, self.spec, self.jp, self.retry_unknown, self.out = agent, spec, journal_path, retry_unknown, out
@@ -1686,6 +1885,12 @@ class Job:
             st = self.j["steps"][i].get("status")
             if st == "done":
                 continue
+            if st == "accepted":
+                if self._confirmed(s):
+                    self._event(i, "done", note="completion confirmed from the console's app enumeration")
+                    continue
+                self._event(i, "accepted", note="acknowledged by the agent, completion not observed; not sent again")
+                raise JobError(f"step {i} ({s['op']}): accepted, completion still not confirmed")
             if st in ("started", "unknown") and s["op"] in ("launch", "close", "press"):
                 if self._confirmed(s):
                     self._event(i, "done", note="confirmed from the console's state after an interruption")
@@ -1695,23 +1900,31 @@ class Job:
                                                     "re-run with --retry-unknown to send it again")
                     raise JobError(f"step {i} ({s['op']}): outcome unknown")
             self._event(i, "started", op=s["op"])
+            acked = []
+
+            def accepted(reply, i=i):
+                acked.append(True)
+                self._event(i, "accepted")
             try:
-                res = self._do(s)
+                res = self._do(s, accepted)
             except OutcomeUnknown as e:
-                self._event(i, "unknown", error=str(e))
+                self._event(i, "unknown", error=_error_meta(e))
                 raise JobError(f"step {i} ({s['op']}): {e}") from e
             except (AgentError, OSError, *ftplib.all_errors) as e:
-                self._event(i, "failed", error=f"{type(e).__name__}: {e}")
+                # after an acknowledgement a timeout or lost observation says nothing about the effect
+                self._event(i, "accepted" if acked else "failed", error=_error_meta(e))
                 raise JobError(f"step {i} ({s['op']}): {e}") from e
-            self._event(i, "done", result=res)
+            self._event(i, "done", result="acknowledged" if isinstance(res, str) else res)
         self.j["io"] = dict(self.a.io)
         self._save()
         return self.j
 
     def _confirmed(self, s):
+        """Positive evidence only: a successful app enumeration that shows the expected effect."""
         try:
             if s["op"] == "launch":
-                return s["titleid"] in self.a.running()
+                st = self.a.state()
+                return st.get("apps_ret", 0) >= 0 and any(x.get("titleid") == s["titleid"] for x in st["apps"])
             if s["op"] == "close":
                 st = self.a.state()
                 if s.get("titleid"):
@@ -1722,16 +1935,16 @@ class Job:
             pass
         return False
 
-    def _do(self, s):
+    def _do(self, s, accepted=None):
         a, op, to = self.a, s["op"], float(s.get("timeout", 60))
         if op == "upload":
             return a.upload(s["src"], s["dst"])
         if op == "collect":
             return a.download(s["src"], s["dst"])
         if op == "launch":
-            return a.launch(s["titleid"], s.get("keep", False), wait=to)
+            return a.launch(s["titleid"], s.get("keep", False), wait=to, accepted=accepted)
         if op == "close":
-            return a.close(s.get("titleid", ""), wait=to)
+            return a.close(s.get("titleid", ""), wait=to, accepted=accepted)
         if op == "press":
             return a.press(s["buttons"], int(s.get("ms", 120)))
         if op == "wait_file":

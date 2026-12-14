@@ -16,7 +16,7 @@ It was written to run performance tests on a Vita unattended: a test script rebo
 the lock screen, launches an app, presses buttons, waits for files to appear, takes screenshots and pulls
 results, all from the PC. It drove the VitaShell VPK install benchmarks of the VitaWorks project.
 
-Current version: **0.4.0** (kernel API 7), see `common/vwagent.h`. 0.4.0 adds an A/B boot loader for
+Current version: **0.4.0** (kernel API 11), see `common/vwagent.h`. 0.4.0 adds an A/B boot loader for
 crash-safe updates, request ids with deduplication and outcome lookup, exclusive control ownership,
 pairing with scoped access for both ports, capability negotiation, region captures, and stricter input
 validation. What of it is validated on hardware and what is not yet is listed in
@@ -281,11 +281,19 @@ loader, which is old code, and by the host.
 The installer uploads to a sibling file. On servers advertising `SITE STAGE` and `SITE COMMIT`,
 the server reserves the target, checks the closed file against its expected SHA-256, and renames it
 into place. Earlier servers use `<name>.part` and `SITE PUBLISH` or two renames. The installer reads
-back data for verification on servers without HASH. If interrupted between renames, run
-`install.py recover` to check the installer's known destinations for rollback files. If both a legacy
-and a new rollback exist for one destination, recovery stops for manual inspection.
-Copies of everything replaced go to `host/backups/<UTC stamp>-<label>/` with a `backup.json` (sizes,
-SHA-256).
+back data for verification on servers without HASH: staged and final bytes are compared with the
+intended SHA-256 (the build manifest), never by size alone, and the rollback copy is kept until that check
+passes. Deletions accept 200, 226 (VitaShell) and 250; a lost rename or delete reply is reconciled by
+looking, never by sending it again. If interrupted between renames, run `install.py recover` to check the
+installer's known destinations for rollback files. It removes a rollback copy only when the destination
+matches an intended digest (build manifest, staged manifest, migration journal, or a valid record CRC);
+otherwise it keeps both and names them. If both a legacy and a new rollback exist for one destination,
+recovery stops for manual inspection.
+Before writing anything, `install`, `migrate`, `update` and `restore-legacy` read and classify the console
+(empty, 0.3.0 pair, A/B, interrupted, indeterminate: a denied or unanswered read is never taken for a
+missing file) and copy both records, both slots, the fixed pair and both configs to
+`host/backups/<UTC stamp>-<label>/` (`state.json` with presence, size and SHA-256, each copy checked
+against a second read on the console; `backup.json` for the fixed pair).
 
 ### Migrating an installed 0.3.0
 
@@ -294,8 +302,11 @@ SHA-256).
 python host/install.py migrate --host <vita-ip>
 ```
 
-1. Checks the effective config loads both lines; refuses if the loader is already installed.
-2. Backs up the installed pair (`host/backups/<stamp>-pre-migrate/`): this is the known-good pair.
+1. Checks the effective config loads both lines; refuses if the console is not positively a 0.3.0 install
+   (any valid record with a non-slot kernel module at the fixed path counts as an installed loader, whatever
+   its version). Records are never deleted to "start over".
+2. Backs up and verifies the console state (`host/backups/<stamp>-pre-migrate/`, see above): the fixed pair
+   is the known-good pair. A journal (`host/backups/journal-<host>.json`) records it.
 3. Uploads the old pair to slot `a` and the new build to slot `b`, each verified.
 4. Writes the record `active=a pending=b`.
 5. Replaces `ur0:tai/vwagent.skprx` with the loader (the only change at a fixed path).
@@ -306,7 +317,8 @@ A crash or power loss at any step leaves a bootable console: before step 5 nothi
 changed; after it the loader boots slot `b` once and then falls back to `a`. The one window where nothing
 answers is a power loss between the two renames of step 5 (no kernel module at the fixed path, so the
 0.3.0 plugin cannot load): run `install.py recover --port 1337` through VitaShell's FTP, reboot, and run
-`migrate` again (it starts over when it finds a record but no loader).
+`migrate` again. It resumes (keeping the record) only when this host's journal matches the fixed pair on the
+console; otherwise it refuses as indeterminate.
 
 **Going back to the installed 0.3.0 pair**, at any time:
 
@@ -324,7 +336,11 @@ python host/install.py update --host <vita-ip>
 ```
 
 Refuses while a slot is pending or the booted slot is not the active one. Use `--no-reboot` to stage only;
-then `commit` after the reboot, or `rollback` before it.
+then `commit` after the reboot, or `rollback` before it. The staged build's identity is kept in
+`host/backups/staged-<host>.json`, so `commit` in a later invocation checks the pending slot booted, the
+version, build id and kernel API, health, and reads the committed record back; without that manifest it
+refuses. A rollback is reported only with proof: a new boot ID (or, for 0.3.0, an uptime shorter than the
+time since the reboot), the known-good slot booted and active, nothing pending, and health.
 
 ### First install
 
@@ -656,7 +672,10 @@ a fixed list (`upload`, `launch`, `wait_file`, `wait_exit`, `wait_foreground`, `
 data), waits at most 4 h. There is no shell or arbitrary command. The journal records each step's
 status and structured errors; a re-run skips finished steps, resumes transfers, and for an interrupted
 `launch`/`close`/`press` checks the console's state instead of repeating it (`--retry-unknown` to send it
-again on purpose).
+again on purpose). A `launch` or `close` the agent acknowledged is recorded as `accepted` at once; when its
+completion is not seen (timeout, lost observation) it stays `accepted` and is never sent again, not even
+with `--retry-unknown`: only a successful app enumeration showing the effect completes it. `failed` means a
+confirmed refusal. The journal keeps error classes and agent error codes, not reply or message text.
 
 ## Access control
 
@@ -890,7 +909,7 @@ Module level: `AgentError`, `OutcomeUnknown`, `CompletionTimeout`, `StorageFull`
 `JobError`, `Job`, `is_read_only(line)`, `write_png(path, w, h, rgba)`, `DEFAULT_HOST`, `CMD_PORT`
 (1339), `FTP_PORT` (1338), `BOOT_QUIET_S` (75), `BOOT_SETTLE_S` (150).
 
-**Command log.** Every client appends each command, reply, connection and FTP command to `out/vwa-cmdlog/<UTC date>.log` in the VitaWorks checkout (or `vwa-cmdlog` in the temp folder), one line with UTC time in ms, process ID and host. After a console crash, the last lines across all client processes show what reached it last. Credentials are written as `<redacted>`, loopback hosts are skipped, and `VWA_CMDLOG_DIR` picks another folder or `off` disables the log. `Agent.io` counts the bytes moved on both ports
+**Command log.** Every client appends each command, reply, connection and FTP command to `out/vwa-cmdlog/<UTC date>.log` in the VitaWorks checkout (or `vwa-cmdlog` in the temp folder), one line with UTC time in ms, process ID, host, direction and metadata only: operation class (a command or FTP verb from a fixed list, else `other`), request id, byte count, reply time and result class (`OK`, `ERR` or the `E_` code). Arguments, paths, reply text and exception messages are never written. After a console crash, the last lines across all client processes show what reached it last. Loopback hosts are skipped, and `VWA_CMDLOG_DIR` picks another folder or `off` disables the log. `Agent.io` counts the bytes moved on both ports
 (host-side record).
 
 ### Batched transfers

@@ -2,7 +2,8 @@
 power loss / crash at every step boundary and inside the file replacement. After each fault the simulated
 console must still boot a working agent (or be recoverable through VitaShell's FTP), and re-running the
 documented command must converge. Run: python -m unittest discover -s tests/py -v"""
-import ftplib, io, json, os, shutil, sys, tempfile, time, unittest
+import contextlib, ftplib, glob, hashlib, io, json, os, runpy, shutil, sys, tempfile, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -13,6 +14,7 @@ import vwaldr  # noqa: E402
 import install  # noqa: E402
 
 vwa.BOOT_QUIET_S = 0
+vwa.BOOT_SETTLE_S = 0   # tests: no post-boot settle wait
 OLD_K, OLD_U = mc.fake_pair("0.3.0", "old", 6, 1)
 
 
@@ -52,9 +54,9 @@ class Base(unittest.TestCase):
         mc.write_out_dir(d, version=version, build=build, **extra)
         return install.Build(d)
 
-    def inst(self, b, hook=None, port=None, health=8):
+    def inst(self, b, hook=None, port=None, health=8, backups=None):
         return install.Installer(agent(self.c, port), b, log=lambda *a: self.logs.append(" ".join(map(str, a))),
-                                 hook=hook, health_timeout=health, backups=os.path.join(self.tmp, "backups"))
+                                 hook=hook, health_timeout=health, backups=backups or os.path.join(self.tmp, "backups"))
 
     def running(self):
         """(version, proto) of the agent that answers, or None."""
@@ -364,6 +366,355 @@ class FreshInstall(Base):
         self.assertEqual((h["version"], h["loader"]["booted"], h["loader"]["pending"]), ("0.4.0", "a", "-"))
         self.inst(b, port=self.c.vs_port).uninstall()
         self.assertNotIn(b"vwagent", self.c.get("/ur0:/tai/config.txt"))
+
+
+# ---------- audit 2026-12-14 W2 regressions (A1, A2, A3) ----------
+WRITES = {"STOR", "APPE", "DELE", "RNFR", "RNTO", "MKD", "RMD"}
+
+
+def writes_since(c, n):
+    """Mutating FTP commands the console received after event index n."""
+    out = []
+    for e in list(c.events[n:]):
+        if e[0] == "ftp" and e[1] == "cmd":
+            kw = e[2]
+            if kw["cmd"] in WRITES or (kw["cmd"] == "SITE" and kw["arg"].split(" ")[0].upper() in ("PUBLISH", "STAGE", "COMMIT")):
+                out.append((kw["cmd"], kw["arg"]))
+    return out
+
+
+def snapshot(c):
+    return {p: bytes(b) for p, b in c.fs.files.items()}
+
+
+def once(pred, action):
+    """An FTP fault that fires one time."""
+    left = [1]
+
+    def f(ev, **kw):
+        if left[0] and pred(ev, kw):
+            left[0] = 0
+            return action
+    return f
+
+
+REC0, REC1 = f"{mc.LDR_DIR}/rec0.txt", f"{mc.LDR_DIR}/rec1.txt"
+SLOT_FILES = [f"{mc.LDR_DIR}/{s}/{n}" for s in "ab" for n in ("vwagent.skprx", "vwagent.suprx")]
+
+
+class MigrationState(Base):
+    """A1: classify before writing; a loader hash is never a reason to delete records."""
+
+    def refused(self, fn, *a, exc=install.InstallError, regex=None):
+        before, n = snapshot(self.c), len(self.c.events)
+        if regex:
+            with self.assertRaisesRegex(exc, regex):
+                fn(*a)
+        else:
+            with self.assertRaises(exc):
+                fn(*a)
+        self.assertEqual(writes_since(self.c, n), [])
+        self.assertEqual(snapshot(self.c), before)
+
+    def test_older_loader_with_valid_records_is_not_an_interrupted_migration(self):
+        self.c = legacy_console()
+        b = self.build()
+        self.inst(b).migrate()
+        self.c.put(mc.FIX_K, mc.fake_bin("loader", v=0))       # an older, working loader
+        self.c.power_cycle()
+        self.assertEqual(self.running(), ("0.4.0", 2))
+        self.refused(self.inst(b).migrate, regex="loader")
+        self.assertIsNotNone(self.inst(b).read_record()[0])
+
+    def test_unreadable_record_writes_nothing(self):
+        self.c = legacy_console()
+        self.c.put(REC0, b"present but unreadable")
+        self.c.fault("ftp", lambda ev, **kw: "deny" if ev in ("retr", "size") and kw["path"] == REC0 else None)
+        self.refused(self.inst(self.build()).migrate)
+
+    def test_malformed_record_writes_nothing(self):
+        self.c = legacy_console()
+        self.c.put(REC1, b"vwaldr1 seq=9 torn")
+        self.refused(self.inst(self.build()).migrate, regex="indeterminate")
+
+    def test_install_refuses_an_existing_legacy_pair(self):
+        self.c = legacy_console()
+        self.refused(self.inst(self.build(), port=self.c.ftp_port).install)
+        self.assertEqual((self.c.get(mc.FIX_K), self.c.get(mc.FIX_U)), (OLD_K, OLD_U))
+
+    def test_build_changed_after_loading_writes_nothing(self):
+        self.c = legacy_console()
+        b = self.build()
+        with open(b.path("vwagent.suprx"), "ab") as f:      # differs from the manifest it was loaded with
+            f.write(b"x")
+        self.refused(self.inst(b).migrate)
+
+    def test_full_state_is_backed_up_and_verified_before_the_first_write(self):
+        self.c = legacy_console()
+        n = len(self.c.events)
+
+        def hook(step):
+            if step == "backup":
+                raise Crash(step)
+        with self.assertRaises(Crash):
+            self.inst(self.build(), hook=hook).migrate()
+        self.assertEqual(writes_since(self.c, n), [])
+        found = glob.glob(os.path.join(self.tmp, "backups", "*", "state.json"))
+        self.assertEqual(len(found), 1, found)
+        st = json.load(open(found[0]))
+        files = st["files"]
+        for p in [REC0, REC1, mc.FIX_K, mc.FIX_U] + SLOT_FILES:
+            self.assertIn(p, files)
+        self.assertEqual(files[mc.FIX_K]["sha256"], hashlib.sha256(OLD_K).hexdigest())
+        self.assertEqual(files[mc.FIX_U]["sha256"], hashlib.sha256(OLD_U).hexdigest())
+        self.assertFalse(files[REC0]["present"])
+        self.assertEqual(st["config"]["path"], "/ur0:/tai/config.txt")
+        for p, m in files.items():          # every copy on disk matches what the console read back twice
+            if m["present"]:
+                with open(os.path.join(os.path.dirname(found[0]), m["file"]), "rb") as f:
+                    self.assertEqual(hashlib.sha256(f.read()).hexdigest(), m["sha256"])
+
+    def crash_after_record(self, b, backups=None):
+        def hook(step):
+            if step == "record":
+                raise Crash(step)
+        with self.assertRaises(Crash):
+            self.inst(b, hook=hook, backups=backups).migrate()
+        self.c.power_cycle()
+        self.assertEqual(self.running(), ("0.3.0", 1))
+
+    def test_interrupted_migration_resumes_without_deleting_records(self):
+        self.c = legacy_console()
+        b = self.build()
+        self.crash_after_record(b)
+        n = len(self.c.events)
+        h = self.inst(b).migrate()
+        self.assertEqual((h["version"], h["loader"]["booted"]), ("0.4.0", "b"))
+        self.assertEqual([w for w in writes_since(self.c, n) if w[0] == "DELE" and "/rec" in w[1]], [])
+        self.assertEqual(self.c.get(f"{mc.LDR_DIR}/a/vwagent.suprx"), OLD_U)
+
+    def test_interrupted_migration_without_its_journal_is_refused(self):
+        self.c = legacy_console()
+        b = self.build()
+        self.crash_after_record(b)
+        self.refused(self.inst(b, backups=os.path.join(self.tmp, "elsewhere")).migrate)
+
+    def restore_case(self, mutate):
+        bk = [d for d in os.listdir(os.path.join(self.tmp, "backups")) if d.endswith("pre-migrate")][0]
+        d = os.path.join(self.tmp, "case-" + str(len(os.listdir(self.tmp))))
+        shutil.copytree(os.path.join(self.tmp, "backups", bk), d)
+        mutate(d)
+        return d
+
+    def test_restore_legacy_validates_every_input_before_writing(self):
+        self.c = legacy_console()
+        b = self.build()
+        self.inst(b).migrate()
+
+        def corrupt_second(d):
+            with open(os.path.join(d, "vwagent.skprx"), "r+b") as f:
+                f.seek(10)
+                f.write(b"#")
+
+        def drop_entry(d):
+            p = os.path.join(d, "backup.json")
+            m = json.load(open(p))
+            del m["files"]["vwagent.skprx"]
+            json.dump(m, open(p, "w"))
+
+        def remove_file(d):
+            os.remove(os.path.join(d, "vwagent.skprx"))
+
+        def bad_json(d):
+            open(os.path.join(d, "backup.json"), "w").write("{")
+        for mutate in (corrupt_second, drop_entry, remove_file, bad_json):
+            with self.subTest(mutate.__name__):
+                self.refused(self.inst(b).restore_legacy, self.restore_case(mutate))
+
+
+class TransferPolicy(Base):
+    """A3: shared FTP reply policy, digest verification against the intended bytes, no discard on SIZE."""
+
+    def test_read_distinguishes_missing_denied_and_unavailable(self):
+        self.c = legacy_console()
+        ins = self.inst(None)
+        self.assertIsNone(ins.read("/ur0:/tai/nothing.bin"))
+        self.assertEqual(ins.read(mc.FIX_U), OLD_U)
+        for action in ("deny", "busy"):
+            with self.subTest(action):
+                self.c.fault("ftp", lambda ev, **kw: action if ev == "retr" and kw["path"] == mc.FIX_U else None)
+                with self.assertRaises(install.InstallError):
+                    ins.read(mc.FIX_U)
+
+    def test_denied_effective_config_is_not_taken_for_absence(self):
+        self.c = legacy_console(config_at="/ux0:/tai/config.txt")
+        self.c.put("/ur0:/tai/config.txt", b"*KERNEL\nur0:tai/vwagent.skprx\n")
+        self.c.fault("ftp", lambda ev, **kw: "deny" if ev in ("retr", "size") and kw["path"] == "/ux0:/tai/config.txt" else None)
+        before, n = snapshot(self.c), len(self.c.events)
+        with self.assertRaises(install.InstallError):
+            self.inst(None, port=self.c.ftp_port).uninstall()
+        self.assertEqual((snapshot(self.c), writes_since(self.c, n)), (before, []))
+
+    def test_recover_keeps_the_rollback_when_the_destination_is_unverified(self):
+        self.c = legacy_console()
+        damaged = bytearray(OLD_U)
+        damaged[100] ^= 1                                    # same size, different bytes
+        self.c.put(mc.FIX_U + ".vwaold", OLD_U)
+        self.c.put(mc.FIX_U, bytes(damaged))
+        with self.assertRaises(install.InstallError) as cm:
+            self.inst(None, port=self.c.vs_port).recover()
+        self.assertIn(mc.FIX_U + ".vwaold", str(cm.exception))
+        self.assertEqual(self.c.get(mc.FIX_U + ".vwaold"), OLD_U)
+        self.assertEqual(self.c.get(mc.FIX_U), bytes(damaged))
+
+    def test_recover_completes_through_vitashell_when_the_destination_matches_the_manifest(self):
+        self.c = legacy_console()
+        b = self.build()
+        dest = f"{mc.LDR_DIR}/a/vwagent.suprx"
+        with open(b.path("vwagent.suprx"), "rb") as f:
+            good = f.read()
+        self.c.put(dest, good)
+        self.c.put(dest + ".vwaold", OLD_U)
+        done = self.inst(b, port=self.c.vs_port).recover()        # VitaShell answers DELE with 226
+        self.assertEqual(len(done), 1)
+        self.assertIsNone(self.c.get(dest + ".vwaold"))
+        self.assertEqual(self.c.get(dest), good)
+
+    def test_recover_reconciles_a_lost_rename_reply(self):
+        self.c = legacy_console()
+        self.c.put(mc.FIX_U + ".vwaold", OLD_U)
+        del self.c.fs.files[mc.FIX_U]
+        self.c.fault("ftp", once(lambda ev, kw: ev == "renamed", "drop_ctrl"))
+        done = self.inst(None, port=self.c.vs_port).recover()
+        self.assertEqual(len(done), 1)
+        self.assertEqual(self.c.get(mc.FIX_U), OLD_U)
+        self.assertIsNone(self.c.get(mc.FIX_U + ".vwaold"))
+        self.assertEqual(sum(1 for e in self.c.events if e[:2] == ("ftp", "cmd") and e[2]["cmd"] == "RNTO"), 1)
+
+
+class DeferredCommit(Base):
+    """A2: the staged manifest survives between CLI runs; commit and rollback need proof."""
+
+    def cli(self, *argv, health=8):
+        env = {k: v for k, v in os.environ.items() if k not in ("VWA_KEY", "VWA_HOST", "VWA_KEY_FILE")}
+        env["VWA_KEY_FILE"] = os.path.join(self.tmp, "no-such-key")      # never a real key
+        bk = os.path.join(self.tmp, "backups")
+
+        class I(install.Installer):
+            def __init__(s, *a, **kw):
+                kw["backups"] = bk
+                super().__init__(*a, **kw)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(vwa, "CMD_PORT", self.c.cmd_port), \
+                mock.patch.object(vwa, "FTP_PORT", self.c.ftp_port), mock.patch.object(install, "Installer", I), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = install.main(list(argv) + ["--host", "127.0.0.1", "--port", str(self.c.ftp_port),
+                                            "--health-timeout", str(health)])
+        return rc, out.getvalue()
+
+    def staged(self):
+        b = self.build()
+        self.c = legacy_console()
+        self.inst(b).migrate()                                   # active b, 0.4.0
+        b2 = self.build("0.4.1", "new2")
+        rc, txt = self.cli("update", "--no-reboot", "--out", b2.dir)
+        self.assertEqual(rc, 0, txt)
+        rec, _ = self.inst(b2).read_record()
+        self.assertEqual((rec.active, rec.pending), ("b", "a"))
+        return b2
+
+    def pending(self):
+        rec, _ = self.inst(None).read_record()
+        return rec.active, rec.pending
+
+    def test_commit_in_a_later_invocation(self):
+        self.staged()
+        self.c.power_cycle()
+        rc, txt = self.cli("commit")
+        self.assertEqual(rc, 0, txt)
+        self.assertEqual(self.pending(), ("a", "-"))
+        h = agent(self.c).hello()
+        self.assertEqual((h["version"], h["loader"]["booted"], h["loader"]["active"]), ("0.4.1", "a", "a"))
+
+    def test_commit_refuses_without_the_staged_manifest(self):
+        self.staged()
+        for p in glob.glob(os.path.join(self.tmp, "backups", "staged-*.json")):
+            os.remove(p)
+        self.c.power_cycle()
+        rc, txt = self.cli("commit")
+        self.assertEqual(rc, 1, txt)
+        self.assertEqual(self.pending(), ("b", "a"))
+
+    def test_commit_refuses_a_different_manifest(self):
+        self.staged()
+        for p in glob.glob(os.path.join(self.tmp, "backups", "staged-*.json")):
+            m = json.load(open(p))
+            m["build_id"] = "other"
+            json.dump(m, open(p, "w"))
+        self.c.power_cycle()
+        rc, txt = self.cli("commit")
+        self.assertEqual(rc, 1, txt)
+        self.assertEqual(self.pending(), ("b", "a"))
+
+    def test_commit_refuses_in_the_same_boot(self):
+        self.staged()
+        rc, txt = self.cli("commit")
+        self.assertEqual(rc, 1, txt)
+        self.assertEqual(self.pending(), ("b", "a"))
+
+    def test_commit_refuses_an_unhealthy_agent(self):
+        self.staged()
+        self.c.health_delay = 3600
+        self.c.power_cycle()
+        rc, txt = self.cli("commit", health=2)
+        self.assertEqual(rc, 1, txt)
+        self.assertEqual(self.pending(), ("b", "a"))
+
+    def test_trial_reboot_that_never_happened_is_not_called_a_rollback(self):
+        self.c = legacy_console()
+        self.inst(self.build()).migrate()
+        self.c.fault("reboot_noop")                    # the agent answers but does not reboot
+        with self.assertRaises(install.InstallError):
+            self.inst(self.build("0.4.1", "new2")).update()
+        self.assertFalse([l for l in self.logs if "already rolled back" in l or "back on the known-good" in l], self.logs)
+        self.assertEqual(self.pending(), ("b", "-"))
+
+    def test_rollback_reboot_needs_a_new_boot(self):
+        self.c = legacy_console()
+        self.inst(self.build()).migrate()
+        b2 = self.build("0.4.1", "new2")
+        mpath = os.path.join(b2.dir, "build-manifest.json")
+        m = json.load(open(mpath))
+        m["build_id"] = "other"                        # wrong identity: rollback through the agent
+        json.dump(m, open(mpath, "w"))
+
+        def hook(step):
+            if step == "rebooted":
+                self.c.fault("reboot_noop")            # the rollback reboot does not happen
+        with self.assertRaises(install.InstallError):
+            self.inst(install.Build(b2.dir), hook=hook).update()
+        self.assertFalse([l for l in self.logs if "back on the known-good" in l], self.logs)
+        self.assertTrue([l for l in self.logs if "not proven" in l], self.logs)
+
+    def test_g5_gate_stops_at_the_first_failed_prerequisite(self):
+        gdir = os.path.normpath(os.path.join(HERE, "..", "..", "host", "hwgates"))
+        fake = mock.Mock()
+        fake.hello.return_value = {"loader": {"active": "b", "pending": "-", "booted": "b", "reason": "active"},
+                                   "health": {"healthy": True}}
+        sys.path.insert(0, gdir)
+        try:
+            import gatelib
+            out = io.StringIO()
+            with mock.patch.object(gatelib.Gate, "agent", lambda self, **kw: fake), \
+                    mock.patch.object(gatelib, "RESULTS", os.path.join(self.tmp, "results")), \
+                    mock.patch.object(sys, "argv", ["g5_update_rollback.py"]), \
+                    mock.patch("subprocess.run", return_value=mock.Mock(returncode=1)), contextlib.redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    runpy.run_path(os.path.join(gdir, "g5_update_rollback.py"), run_name="__main__")
+        finally:
+            sys.path.remove(gdir)
+        self.assertNotEqual(cm.exception.code, 0)
+        fake.reboot.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -144,8 +144,7 @@ static void auth_reset(const char *why) {
  * Wi-Fi has been down for NET_WAKE_AFTER_US, ask for the display (what the PS press does), at most every
  * NET_WAKE_EVERY_US, and log it. A tick that comes TICK_GAP_US late is logged too: that would mean a real
  * suspend, which this cannot undo. */
-#define NET_WAKE_AFTER_US (4ull * 1000 * 1000)
-#define NET_WAKE_EVERY_US (30ull * 1000 * 1000)
+#include "netwatch.h"   /* NET_WAKE_AFTER_US, NET_WAKE_EVERY_US, SCREEN_OFF_AFTER_US and the decisions (A6) */
 #define TICK_GAP_US (10ull * 1000 * 1000)
 /* For the first BOOT_HOLD_US of uptime the screen is held on too, so the shell does not start that
  * standby while nobody has touched the console yet. The urge comes only in the first moments after boot:
@@ -153,8 +152,7 @@ static void auth_reset(const char *why) {
  * a wake has brought Wi-Fi back, the agent turns the display off itself (as "screen off" does, which keeps
  * the network): a screen left on through long tests burns in. Not while a client holds the screen. */
 #define BOOT_HOLD_US (90ull * 1000 * 1000)
-#define SCREEN_OFF_AFTER_US (30ull * 1000 * 1000)
-static uint64_t woke_at;   /* when net_watch last turned the display on; 0 = not pending */
+static NetWatch g_nw = {-1000, 0, 0, 0};
 
 static void display_off(const char *why, uint64_t now) {
   if (lease_active(&g_lease, now)) { alog("awake: %s, screen held by a client: display stays on", why); return; }
@@ -175,8 +173,7 @@ static int netctl_resolved(void) {
 }
 
 static void net_watch(uint64_t now) {
-  static uint64_t down_since, last_wake;
-  static int last = -1000, unresolved_logged;
+  static int unresolved_logged;
   if (!netctl_resolved()) {
     if (!unresolved_logged) { unresolved_logged = 1; alog("net: SceNetCtl not found yet, Wi-Fi watch waits"); }
     g_stats.net_state = -1;
@@ -185,23 +182,18 @@ static void net_watch(uint64_t now) {
   int st = 0, r = p_inet_get_state(&st);
   if (r < 0) st = r;
   g_stats.net_state = st;
-  if (st == SCE_NETCTL_STATE_CONNECTED && woke_at && now - down_since >= SCREEN_OFF_AFTER_US) {
-    woke_at = 0;
-    display_off("Wi-Fi back after a wake", now);
+  int prev;
+  uint64_t since = g_nw.since;
+  int act = nw_step(&g_nw, st, SCE_NETCTL_STATE_CONNECTED, __atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED), now, &prev);
+  if (act & NW_CHANGED) alog("net: state %d -> %d", prev, st);
+  if (act & NW_DROP) __atomic_add_fetch(&g_stats.net_drops, 1, __ATOMIC_RELAXED);
+  if (act & NW_DISPLAY_OFF) display_off("Wi-Fi back 30 s after a wake", now);
+  if (act & NW_WAKE) {
+    sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
+    int w = scePowerRequestDisplayOn();
+    __atomic_add_fetch(&g_stats.net_wakes, 1, __ATOMIC_RELAXED);
+    alog("net: down %llu s (state %d): display on -> 0x%08x", (now - since) / 1000000, st, w);
   }
-  if (st != last) {
-    alog("net: state %d -> %d", last, st);
-    if (last == SCE_NETCTL_STATE_CONNECTED) __atomic_add_fetch(&g_stats.net_drops, 1, __ATOMIC_RELAXED);
-    last = st;
-    down_since = now;
-  }
-  if (st == SCE_NETCTL_STATE_CONNECTED || __atomic_load_n(&g_keep.mode, __ATOMIC_RELAXED) < 1) return;
-  if (now - down_since < NET_WAKE_AFTER_US || (last_wake && now - last_wake < NET_WAKE_EVERY_US)) return;
-  last_wake = woke_at = now;
-  sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_OLED_OFF);
-  int w = scePowerRequestDisplayOn();
-  __atomic_add_fetch(&g_stats.net_wakes, 1, __ATOMIC_RELAXED);
-  alog("net: down %llu s (state %d): display on -> 0x%08x", (now - down_since) / 1000000, st, w);
 }
 
 static int keepawake_thread(SceSize args, void *argp) {

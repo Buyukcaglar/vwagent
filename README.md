@@ -197,8 +197,10 @@ It:
 4. builds the kernel module (`kernel/`) and the loader (`loader/`), which also produce the weak stub
    libraries `libvwagent_stub_weak.a` and `libvwagent_ldr_stub_weak.a`;
 5. builds the plugin (`plugin/`) against both;
-6. copies `vwagent.skprx`, `vwagent.suprx` and `vwagent_ldr.skprx` to `out/` and writes
-   `out/build-manifest.json`: version, kernel API, build id, source commit, dirty flag, UTC build time,
+6. publishes `vwagent.skprx`, `vwagent.suprx`, `vwagent_ldr.skprx` and `vwagent_ldr_dryrun.skprx` as one set
+   (`publish_build.py`): the set is checked, kept unchanged in `out/bundles/<id>/` and copied to `out/`, with
+   `out/build-manifest.json` written last. If the newest build fails, `out/` has no manifest and `install.py`
+   refuses it; earlier builds stay installable with `--out out/bundles/<id>`. The manifest holds version, kernel API, build id, source commit, dirty flag, UTC build time,
    toolchain versions, and size, SHA-256 and CRC-32 of each file. `install.py` refuses files that do not
    match their manifest, and builds from dirty sources unless `--allow-dirty`.
 

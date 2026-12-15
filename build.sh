@@ -1,7 +1,9 @@
 #!/bin/bash
 # Build vwagent (run in WSL): out/vwagent.skprx, out/vwagent.suprx, out/vwagent_ldr.skprx and
-# out/build-manifest.json (source commit, dirty state, toolchain, output sizes and hashes).
-set -e
+# out/build-manifest.json (source commit, dirty state, toolchain, output sizes and hashes). The set is
+# published as a whole by publish_build.py: out/bundles/<id>/ keeps every build, out/ holds the newest, and
+# after a failed newest build out/ has no manifest, so install.py refuses it.
+set -euo pipefail
 export VITASDK=${VITASDK:-$HOME/vitasdk}; export PATH=$VITASDK/bin:$PATH
 SRC=$(cd "$(dirname "$0")" && pwd)
 # BUILD_DIR is a shared parent. Only a fresh child belongs to this invocation.
@@ -12,6 +14,20 @@ parent=$(cd -- "$parent" && pwd -P)
 OUT=$(cd -- "$OUT" && pwd -P)
 B=$(mktemp -d -- "$parent/.vwagent.XXXXXXXX")
 printf 'work directory: %s\n' "$B" >&2
+SEQ=$(python3 "$SRC/publish_build.py" number "$OUT")
+STAGE=""; DONE=0
+on_exit() {
+  local rc=$?
+  [ "$DONE" = 1 ] && return 0
+  [ "$rc" -ne 0 ] || rc=1
+  set +e
+  [ -z "$STAGE" ] || rm -rf -- "$STAGE"   # this build's own stage only
+  python3 "$SRC/publish_build.py" fail "$OUT" "$SEQ"
+  echo "BUILD FAILED (exit $rc); logs in $B; $OUT holds no current build unless a newer one set it" >&2
+  exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 143' INT TERM
 COMMIT=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || echo none)
 DIRTY=0
 # dirty = tracked content differs from the commit (line-ending-only differences of a Windows checkout do not count)
@@ -31,10 +47,11 @@ build loader loader-dryrun -DVWA_LDR_DRYRUN=ON   # log-only loader for the hardw
 KSTUB=$(dirname "$(find "$B/kernel" -name 'libvwagent_stub_weak.a' | head -1)")
 LSTUB=$(dirname "$(find "$B/loader" -name 'libvwagent_ldr_stub_weak.a' | head -1)")
 build plugin plugin -DKERNEL_STUBS="$KSTUB" -DLOADER_STUBS="$LSTUB"
-cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$OUT/"
-cp "$B/loader-dryrun/vwagent_ldr.skprx" "$OUT/vwagent_ldr_dryrun.skprx"
+STAGE=$(mktemp -d -- "$OUT/.stage.XXXXXXXX")
+cp "$B/kernel/vwagent.skprx" "$B/plugin/vwagent.suprx" "$B/loader/vwagent_ldr.skprx" "$STAGE/"
+cp "$B/loader-dryrun/vwagent_ldr.skprx" "$STAGE/vwagent_ldr_dryrun.skprx"
 GCC=$(arm-vita-eabi-gcc --version | head -1)
-python3 - "$OUT" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" "$SRC" <<'PY'
+python3 - "$STAGE" "$COMMIT" "$DIRTY" "$BUILD_ID" "$GCC" "$VITASDK" "$SRC" <<'PY'
 import hashlib, json, os, sys, time, zlib, re
 out, commit, dirty, bid, gcc, sdk, src = sys.argv[1:]
 hdr = open(os.path.join(src, 'common', 'vwagent.h')).read()
@@ -50,6 +67,9 @@ except OSError: pass
 m = {'agent': 'vwagent', 'version': ver, 'kernel_api': api, 'build_id': bid, 'source_commit': commit,
      'dirty': dirty == '1', 'built_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
      'toolchain': {'gcc': gcc, 'vitasdk': sdkv}, 'files': files}
-json.dump(m, open(os.path.join(out, 'build-manifest.json'), 'w'), indent=2)
+with open(os.path.join(out, 'build-manifest.json'), 'w') as f:
+    json.dump(m, f, indent=2)
 print(json.dumps(m, indent=2))
 PY
+python3 "$SRC/publish_build.py" publish "$STAGE" "$OUT" "$SEQ"
+STAGE=""; DONE=1

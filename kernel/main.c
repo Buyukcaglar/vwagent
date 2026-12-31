@@ -25,6 +25,7 @@ SceUID ksceKernelSysrootGetShellPid(void);   /* SceSysrootForDriver (sysroot.h w
 #include <stddef.h>
 #include "../common/vwagent.h"
 #include "../common/gesture.h"
+#include "../common/touchrec.h"
 
 #define ENTER_SYSCALL(state) do { \
     asm volatile("mrc p15, 0, %0, c13, c0, 3" : "=r"(state)); \
@@ -549,24 +550,24 @@ static int touch_inject_do(unsigned int port, TouchData *data, unsigned int nbuf
 
 /* Touch recorder: what the reader actually got (after injection), for calls where a finger is down
  * in the newest sample or an injected gesture is running. Compare a real gesture with an injected one. */
-#define REC_MAX 64
+#define REC_MAX VWA_TOUCHREC_MAX
 typedef struct {
   unsigned int now, n, injecting, reserved;
   unsigned int ts[16];
   unsigned char first[144], last[144];
 } RecEnt;                                         /* 368 bytes */
 static RecEnt rec[REC_MAX];
-static volatile int rec_armed, rec_n;
+static VwaTouchRecState rec_st;                   /* the rules are in common/touchrec.h */
 
 static void touch_record(unsigned int port, TouchData *data, unsigned int nbufs, int ret) {
-  if (!rec_armed || port != 0 || ret <= 0 || !data || rec_n >= REC_MAX) return;
+  if (port != 0 || ret <= 0 || !data || !tr_enter(&rec_st, REC_MAX)) return;
   int n = ret < (int)nbufs ? ret : (int)nbufs;
   if (n > 64) n = 64;
   unsigned int num = 0, injecting = vg_active(&gst) ? 1 : 0;
   ksceKernelCopyFromUser(&num, &data[n - 1].reportNum, 4);
-  if (!num && !injecting) return;
-  int k = __atomic_fetch_add(&rec_n, 1, __ATOMIC_SEQ_CST);
-  if (k >= REC_MAX) return;
+  if (!num && !injecting) goto out;
+  int k = tr_claim(&rec_st, REC_MAX);
+  if (k < 0) goto out;
   RecEnt *e = &rec[k];
   e->now = ksceKernelGetSystemTimeLow();
   e->n = n;
@@ -578,6 +579,17 @@ static void touch_record(unsigned int port, TouchData *data, unsigned int nbufs,
   }
   ksceKernelCopyFromUser(e->first, &data[0], 144);
   ksceKernelCopyFromUser(e->last, &data[n - 1], 144);
+out:
+  tr_leave(&rec_st);
+}
+
+/* Wait until no hook is writing an entry (a few copies: microseconds). ctrl_mtx held. 0, or VWA_KERR_BUSY after 100 ms. */
+static int rec_wait_quiet(void) {
+  for (int i = 0; !tr_quiet(&rec_st); i++) {
+    if (i >= 1000) return VWA_KERR_BUSY;
+    ksceKernelDelayThread(100);
+  }
+  return 0;
 }
 
 static int touch_inject(unsigned int port, TouchData *data, unsigned int nbufs, int ret) {
@@ -589,9 +601,14 @@ static int touch_inject(unsigned int port, TouchData *data, unsigned int nbufs, 
 int vwaKTouchRec(unsigned int arm) {
   unsigned int state;
   ENTER_SYSCALL(state);
-  if (arm) { rec_armed = 0; rec_n = 0; rec_armed = 1; }
-  else rec_armed = 0;
-  int n = rec_n > REC_MAX ? REC_MAX : rec_n;
+  ksceKernelLockFastMutex(&ctrl_mtx);
+  tr_stop(&rec_st);
+  int n = rec_wait_quiet();
+  if (n >= 0) {
+    if (arm) tr_start(&rec_st);
+    n = arm ? 0 : (int)tr_count(&rec_st, REC_MAX);
+  }
+  ksceKernelUnlockFastMutex(&ctrl_mtx);
   EXIT_SYSCALL(state);
   return n;
 }
@@ -599,10 +616,12 @@ int vwaKTouchRec(unsigned int arm) {
 int vwaKTouchRecGet(void *dst, unsigned int size) {
   unsigned int state;
   ENTER_SYSCALL(state);
-  int n = rec_n > REC_MAX ? REC_MAX : rec_n;
-  unsigned int bytes = n * sizeof(RecEnt);
+  ksceKernelLockFastMutex(&ctrl_mtx);              /* no restart while the entries are copied */
+  unsigned int bytes = tr_count(&rec_st, REC_MAX) * sizeof(RecEnt);
+  int ret = rec_wait_quiet();                      /* after the count: those entries are complete */
   if (bytes > size) bytes = size - size % sizeof(RecEnt);
-  int ret = ksceKernelCopyToUser(dst, rec, bytes);
+  if (ret >= 0 && bytes) ret = ksceKernelCopyToUser(dst, rec, bytes);
+  ksceKernelUnlockFastMutex(&ctrl_mtx);
   EXIT_SYSCALL(state);
   return ret < 0 ? ret : (int)(bytes / sizeof(RecEnt));
 }

@@ -2,7 +2,7 @@
 #ifndef VWAGENT_H
 #define VWAGENT_H
 
-#define VWA_VERSION_STR "0.4.0"
+#define VWA_VERSION_STR "0.4.1"
 #define VWA_KERNEL_API  11
 #ifndef VWA_BUILD_ID
 #define VWA_BUILD_ID "unknown"   /* build.sh passes the source commit (+"-dirty") */
@@ -20,6 +20,7 @@
 #define VWA_KERR_CHANGED     ((int)0x80F70003)   /* VWA_FB_EXPECT: owner/geometry differs from the expectation */
 #define VWA_KERR_UNVALIDATED ((int)0x80F70004)   /* fw-specific feature on an unvalidated SceTouch build */
 #define VWA_KERR_ARGS        ((int)0x80F70005)
+#define VWA_KERR_BUSY        ((int)0x80F70006)   /* touch recorder: a hook did not finish its entry in time */
 
 typedef struct VwaFbInfo {
   unsigned int size;     /* sizeof(VwaFbInfo), set by the caller */
@@ -140,12 +141,13 @@ int vwaKTouchSweep(void);
  * data (ret > 0), reports written at user level, last ret seen, driver callback registered (1/0),
  * driver callback calls, samples injected by the driver callback. */
 int vwaKTouchStatus(unsigned int *out15);
-/* Touch recorder (front panel): arm != 0 clears and starts it, 0 stops it; returns entries so far.
+/* Touch recorder (front panel): arm != 0 clears and starts it, 0 stops it; returns entries so far
+ * or VWA_KERR_BUSY (then it is stopped and nothing was cleared).
  * Records calls where a finger is down in the newest sample or a gesture is being injected. */
 int vwaKTouchRec(unsigned int arm);
 #define VWA_TOUCHREC_ENTRY 368   /* u32 now, n, injecting, 0; u32 ts[16]; first sample[144], newest[144] */
 #define VWA_TOUCHREC_MAX   64
-/* Copies the entries to dst; returns how many. */
+/* Copies the complete entries to dst; returns how many, or an error (< 0). */
 int vwaKTouchRecGet(void *dst, unsigned int size);
 /* (API 7) Kernel module identity, firmware and touch state. */
 int vwaKInfo(VwaKInfo *out);

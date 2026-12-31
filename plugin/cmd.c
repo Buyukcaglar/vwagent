@@ -675,9 +675,13 @@ static void h_capture(Sess *s, char *arg) {
 static void h_touchrec(Sess *s, char *arg) {
   /* touchrec start | stop | get   (get: binary reply, VWA_TOUCHREC_ENTRY bytes per entry) */
   if (!agent_kernel_ok()) { sess_reply(s, "ERR kernel module not available"); return; }
-  if (!strcmp(arg, "start")) { if (sess_need_global(s, NULL)) sess_reply(s, "OK %d", vwaKTouchRec(1)); }
-  else if (!strcmp(arg, "stop")) { if (sess_need_global(s, NULL)) sess_reply(s, "OK %d", vwaKTouchRec(0)); }
-  else if (!strcmp(arg, "get")) {
+  int start = !strcmp(arg, "start");
+  if (start || !strcmp(arg, "stop")) {
+    if (!sess_need_global(s, NULL)) return;
+    int n = vwaKTouchRec(start);
+    if (n < 0) sess_reply(s, "ERR 0x%08x", n);
+    else sess_reply(s, "OK %d", n);
+  } else if (!strcmp(arg, "get")) {
     SceUID ru;
     unsigned int sz = VWA_TOUCHREC_ENTRY * VWA_TOUCHREC_MAX;
     void *rb = block_alloc(&ru, sz);

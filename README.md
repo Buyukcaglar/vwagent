@@ -16,7 +16,8 @@ It was written to run performance tests on a Vita unattended: a test script rebo
 the lock screen, launches an app, presses buttons, waits for files to appear, takes screenshots and pulls
 results, all from the PC. It drove the VitaShell VPK install benchmarks of the VitaWorks project.
 
-Current version: **0.4.0** (kernel API 11), see `common/vwagent.h`. 0.4.0 adds an A/B boot loader for
+Current version: **0.4.1** (kernel API 11), see `common/vwagent.h`. 0.4.1 fixes data races in the touch
+recorder ([issue #1](https://github.com/Buyukcaglar/vwagent/issues/1)). 0.4.0 added an A/B boot loader for
 crash-safe updates, request ids with deduplication and outcome lookup, exclusive control ownership,
 pairing with scoped access for both ports, capability negotiation, region captures, and stricter input
 validation. What of it is validated on hardware and what is not yet is listed in
@@ -600,6 +601,11 @@ gesture with an injected one.
   bytes, little-endian: `u32 now, u32 samples, u32 injecting, u32 0, u32 timestamps[16]`, then the first
   and the newest sample of the call, 144 bytes each, in `SceTouchData` layout.
 
+Since 0.4.1 the recorder state follows the rules in `common/touchrec.h` (host-tested under TSAN): `start`
+waits for reads that are still being recorded before it clears, so a recording holds only its own entries,
+and `get` returns only complete entries, also while recording. If such a read does not finish within 100 ms,
+the command fails with `ERR 0x80f70006`.
+
 `Agent.touchrec("get")` decodes the entries into dictionaries.
 
 ## Requests, outcomes and retries
@@ -1152,6 +1158,7 @@ These were learned the hard way while building and using vwagent.
 |---|---|---|
 | line framing, parsers, bounded JSON | C tests (ASAN/UBSAN) | - |
 | gesture publication, wrap-safe expiry, replacement during callback | C tests incl. a 200k-iteration threaded stress (TSAN) | `g2_touch_idle.py` (idle > 75 min after one tap) |
+| touch recorder restart and read races (0.4.1) | C tests incl. a threaded stress (TSAN) | - |
 | screen lease races | C tests (TSAN) | - |
 | request ids, dedup, ownership, auth, FTP path policy | C tests of the real dispatch table; Python mock end-to-end | `g3_wifi_soak.py` (Wi-Fi interruptions), `g9_auth.py` |
 | A/B record and boot decision | C tests + Python port checked against C vectors; mock console with power loss at every install step | `g5_update_rollback.py` (auto and explicit rollback) |
